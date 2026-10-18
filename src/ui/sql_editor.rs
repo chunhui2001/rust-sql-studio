@@ -1,0 +1,1008 @@
+use std::collections::HashMap;
+use std::ops::Range;
+use std::rc::Rc;
+use std::time::Duration;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    input::{Editor, EditorState, Input, InputEvent, InputState},
+    menu::{PopupMenu, PopupMenuItem},
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::component::v_flex;
+use gpui_kit::*;
+
+use crate::db;
+use crate::sql::templates::{Template, qualified_table, table_statement};
+use crate::sql::variables::{self, Variable};
+use crate::sql::{Dialect, executable_statements, format_sql, split_statements};
+use crate::store::{EDITOR_SQL_SETTING, Store};
+use crate::ui::{maximize_icon, minimize_icon, selectable_text};
+use crate::ui::table_drag::{DraggedColumns, DraggedTable};
+use crate::ui::statement_gutter::{EDITOR_TEXT_INSET, Gutter, SqlOutline};
+
+/// Space between the line-number gutter and the SQL text, equal to the
+/// editor's top padding.
+const EDITOR_GAP: Pixels = px(8.);
+
+const VARIABLE_INPUT_WIDTH: f32 = 200.;
+
+actions!(sql_editor, [ToggleComment, SaveSql, ToggleEditorFullscreen, RunStatement]);
+
+/// Key context of the SQL text area, for its shortcuts.
+pub const KEY_CONTEXT: &str = "SqlEditor";
+
+/// How long typing must pause before the editor text is saved.
+const SAVE_DELAY: Duration = Duration::from_millis(500);
+
+const DEFAULT_SQL: &str = "SELECT id, name\nFROM users\nWHERE age > 18\nORDER BY id DESC;";
+
+/// Which part of the editor a run executes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunScope {
+    Selection,
+    /// Everything in the editor.
+    All,
+    /// The statement under the caret.
+    Statement,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SqlEditorEvent {
+    Run,
+    /// Run the selection as one block, or the statement under the caret when nothing is selected.
+    RunStatement,
+    Check,
+    /// Save the editor's text under a name (⌘S).
+    Save,
+    /// Editor area expanded to fill the workspace content region (or restored).
+    ToggleFullscreen,
+}
+
+/// Statement menu shown where a table was dropped.
+struct DropMenu {
+    menu: Entity<PopupMenu>,
+    position: Point<Pixels>,
+    _dismiss: Subscription,
+}
+
+/// Vertical insert marker while dragging column names over the editor.
+struct ColumnDropCaret {
+    /// Byte offset where names will be inserted (to the right of the bar).
+    offset: usize,
+    /// Top of the bar in window coordinates.
+    origin: Point<Pixels>,
+    height: Pixels,
+}
+
+/// Value box for one `${name}` variable in the SQL.
+struct VariableInput {
+    name: SharedString,
+    input: Entity<InputState>,
+    _subscription: Subscription,
+}
+
+/// Toolbar (run / format / check) plus the SQL code editor.
+pub struct SqlEditor {
+    editor: Entity<EditorState>,
+    outline: Rc<SqlOutline>,
+    dialect: Dialect,
+    status: SharedString,
+    drop_menu: Option<DropMenu>,
+    /// Insert bar while dragging [`DraggedColumns`] over the editor.
+    column_drop_caret: Option<ColumnDropCaret>,
+    columns_task: Option<Task<()>>,
+    /// In order of first use in the SQL.
+    variables: Vec<VariableInput>,
+    /// Where the text is kept for the next start; `None` without a data directory.
+    store: Option<Store>,
+    /// Off until the saved text has been restored, so the sample SQL can't overwrite it.
+    saving: bool,
+    save_task: Option<Task<()>>,
+    _load_task: Option<Task<()>>,
+    _subscription: Subscription,
+    /// Keeps this view notifying when the caret moves, not only when the text changes.
+    _cursor: Subscription,
+    _quit: Subscription,
+    /// Whether the editor fills the workspace content area.
+    editor_fullscreen: bool,
+}
+
+impl EventEmitter<SqlEditorEvent> for SqlEditor {}
+
+impl SqlEditor {
+    pub fn new(dialect: Dialect, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("sql")
+                // Line numbers are drawn by our own gutter, which maps buffer
+                // lines straight to rows.
+                .line_number(false)
+                .soft_wrap(false)
+                .folding(false)
+                .default_value(DEFAULT_SQL)
+        });
+        let subscription = cx.subscribe_in(&editor, window, |this, _, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.refresh_outline(window, cx);
+            }
+        });
+        let cursor = cx.observe(&editor, |_, _, cx| cx.notify());
+        let mut this = Self {
+            outline: Rc::new(SqlOutline::new(DEFAULT_SQL)),
+            editor,
+            dialect,
+            status: "就绪".into(),
+            drop_menu: None,
+            column_drop_caret: None,
+            columns_task: None,
+            variables: Vec::new(),
+            store: Store::default_location().ok(),
+            saving: false,
+            save_task: None,
+            _load_task: None,
+            _subscription: subscription,
+            _cursor: cursor,
+            _quit: cx.on_app_quit(|this, cx| {
+                let save = this.save_now(cx);
+                async move {
+                    if let Some(save) = save {
+                        save.await;
+                    }
+                }
+            }),
+            editor_fullscreen: false,
+        };
+        this.sync_variables(window, cx);
+        this.restore_saved_text(window, cx);
+        this
+    }
+
+    /// Replaces the sample SQL with the text saved by the last run, if any.
+    fn restore_saved_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let load = cx.background_spawn(async move { store.setting(EDITOR_SQL_SETTING).await });
+        self._load_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let saved = load.await.ok().flatten();
+            _ = this.update_in(cx, |this, window, cx| {
+                this.saving = true;
+                let untouched = this.text(cx) == DEFAULT_SQL;
+                if let Some(saved) = saved.filter(|_| untouched) {
+                    this.editor
+                        .update(cx, |editor, cx| editor.set_value(saved, window, cx));
+                    this.refresh_outline(window, cx);
+                }
+            });
+        }));
+    }
+
+    /// Saves the text once typing pauses.
+    fn schedule_save(&mut self, cx: &mut Context<Self>) {
+        if !self.saving {
+            return;
+        }
+        self.save_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_DELAY).await;
+            let save = this.update(cx, |this, cx| this.save_now(cx)).ok().flatten();
+            if let Some(save) = save {
+                save.await;
+            }
+        }));
+    }
+
+    fn save_now(&mut self, cx: &mut Context<Self>) -> Option<Task<()>> {
+        let store = self.store.clone().filter(|_| self.saving)?;
+        let text = self.text(cx);
+        Some(cx.background_spawn(async move {
+            _ = store.set_setting(EDITOR_SQL_SETTING, &text).await;
+        }))
+    }
+
+    pub fn text(&self, cx: &App) -> String {
+        self.editor.read(cx).value().to_string()
+    }
+
+    /// The selected text, or all of the editor when nothing is selected, with variables
+    /// substituted. Fails with a message when a variable it uses has no value.
+    pub fn sql_to_run(&self, cx: &App) -> Result<(String, RunScope), String> {
+        let editor = self.editor.read(cx);
+        if editor.selected_range().is_empty() {
+            let sql = editor.value().to_string();
+            return self.substitute(&sql, cx).map(|sql| (sql, RunScope::All));
+        }
+        let sql = editor.selected_text().to_string();
+        self.substitute(&sql, cx).map(|sql| (sql, RunScope::Selection))
+    }
+
+    /// The selected text, or the statement under the caret when nothing is selected,
+    /// with variables substituted.
+    pub fn statement_to_run(&self, cx: &App) -> Result<(String, RunScope), String> {
+        let editor = self.editor.read(cx);
+        let selected = editor.selected_text().to_string();
+        if !selected.trim().is_empty() {
+            return self.substitute(&selected, cx).map(|sql| (sql, RunScope::Selection));
+        }
+        let text = editor.value();
+        let sql = self
+            .outline
+            .statement_range_at(editor.cursor())
+            .and_then(|range| text.get(range))
+            .unwrap_or_default();
+        self.substitute(sql, cx).map(|sql| (sql, RunScope::Statement))
+    }
+
+    fn substitute(&self, sql: &str, cx: &App) -> Result<String, String> {
+        let values: HashMap<String, String> = self
+            .variables
+            .iter()
+            .map(|v| (v.name.to_string(), v.input.read(cx).value().to_string()))
+            .collect();
+        variables::substitute(sql, &values)
+            .map_err(|missing| format!("请先填写变量：{}", missing.join("、")))
+    }
+
+    /// Adds `sql` as a new statement at the bottom, keeping what is already there,
+    /// and puts the caret at its end.
+    pub fn append_statement(&mut self, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |editor, cx| {
+            let (range, insert) = append_edit(&editor.value(), sql);
+            editor.set_selected_range(range, cx);
+            editor.replace(insert.as_str(), window, cx);
+            let end = editor.value().len();
+            editor.set_selected_range(end..end, cx);
+        });
+        self.refresh_outline(window, cx);
+    }
+
+    /// Comments out the lines of the selection (or the caret's line) with `-- `,
+    /// or uncomments them when they all are comments already.
+    fn toggle_comment(&mut self, _: &ToggleComment, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |editor, cx| {
+            let (range, replacement, selection) =
+                toggle_comment_edit(&editor.value(), editor.selected_range());
+            editor.set_selected_range(range, cx);
+            editor.replace(replacement.as_str(), window, cx);
+            editor.set_selected_range(selection, cx);
+        });
+        self.refresh_outline(window, cx);
+    }
+
+    fn refresh_outline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.outline = Rc::new(SqlOutline::new(&self.text(cx)));
+        self.sync_variables(window, cx);
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    /// One input per variable in the SQL; inputs of variables still in use keep their value.
+    fn sync_variables(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let found = variables::variables(&self.text(cx));
+        if found.len() == self.variables.len()
+            && found.iter().zip(&self.variables).all(|(f, v)| f.name == v.name.as_ref())
+        {
+            return;
+        }
+        let mut old = std::mem::take(&mut self.variables);
+        self.variables = found
+            .into_iter()
+            .map(|var| match old.iter().position(|v| v.name.as_ref() == var.name) {
+                Some(ix) => old.swap_remove(ix),
+                None => self.variable_input(var, window, cx),
+            })
+            .collect();
+    }
+
+    fn variable_input(
+        &self,
+        var: Variable,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> VariableInput {
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).default_value(var.default.unwrap_or_default())
+        });
+        let subscription = cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                cx.emit(SqlEditorEvent::Run);
+            }
+        });
+        VariableInput {
+            name: var.name.into(),
+            input,
+            _subscription: subscription,
+        }
+    }
+
+    /// Cursor as `line:column`, 1-based; with a selection, also the span size.
+    pub fn cursor_label(&self, cx: &App) -> SharedString {
+        let editor = self.editor.read(cx);
+        let pos = editor.cursor_position();
+        let selection = (!editor.selected_range().is_empty())
+            .then(|| editor.selected_text().to_string());
+        format_cursor_label(
+            pos.line as usize + 1,
+            pos.character as usize + 1,
+            selection.as_deref(),
+        )
+        .into()
+    }
+
+    pub fn set_status(&mut self, status: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.status = status.into();
+        cx.notify();
+    }
+
+    pub fn set_dialect(&mut self, dialect: Dialect, cx: &mut Context<Self>) {
+        self.dialect = dialect;
+        self.set_status(format!("已切换到 {} 方言", dialect.label()), cx);
+    }
+
+    /// Formats the selected text, or the whole document when nothing is
+    /// selected. The replacement is a single undoable edit and stays selected.
+    fn format_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dialect = self.dialect;
+        let formatted_selection = self.editor.update(cx, |editor, cx| {
+            let has_selection = !editor.selected_range().is_empty();
+            if !has_selection {
+                editor.select_all(window, cx);
+            }
+            let range = editor.selected_range();
+            let original = editor.selected_text().to_string();
+            let formatted = format_sql(&original, dialect);
+            if formatted != original {
+                editor.replace(formatted.as_str(), window, cx);
+                editor.set_selected_range(range.start..range.start + formatted.len(), cx);
+            }
+            editor.focus(window, cx);
+            has_selection
+        });
+        self.refresh_outline(window, cx);
+
+        self.set_status(
+            if formatted_selection {
+                "已格式化选中的 SQL"
+            } else {
+                "未选中文本，已格式化全部 SQL"
+            },
+            cx,
+        );
+    }
+
+    /// Line under `position`, which may be past the last line.
+    fn line_at(&self, position: Point<Pixels>, cx: &App) -> usize {
+        let state = self.editor.read(cx);
+        let Some(line_height) = state.line_height() else {
+            return usize::MAX;
+        };
+        let top = state.input_bounds().origin.y + state.scroll_offset().y;
+        ((position.y - top) / line_height).floor().max(0.) as usize
+    }
+
+    /// Byte offset under `position` (line from Y, column estimated from monospace width).
+    fn offset_at_position(&self, position: Point<Pixels>, cx: &App) -> usize {
+        let line = self.line_at(position, cx);
+        let state = self.editor.read(cx);
+        let text = state.value();
+        let (line_start, content) = line_start_content(&text, line);
+        let bounds = state.input_bounds();
+        let scroll = state.scroll_offset();
+        let char_w = cx.theme().mono_font_size * 0.6;
+        if char_w <= px(0.) {
+            return line_start;
+        }
+        let x = (position.x - bounds.origin.x - scroll.x).max(px(0.));
+        let col = (x / char_w).floor() as usize;
+        let byte_off: usize = content.chars().take(col).map(|c| c.len_utf8()).sum();
+        line_start + byte_off.min(content.len())
+    }
+
+    /// Insert bar geometry for `offset`, aligned with [`Self::offset_at_position`].
+    fn caret_for_offset(&self, offset: usize, cx: &App) -> Option<ColumnDropCaret> {
+        let state = self.editor.read(cx);
+        let line_height = state.line_height()?;
+        let text = state.value();
+        let (line, line_start) = line_index_at_offset(&text, offset);
+        let col = text
+            .get(line_start..offset.min(text.len()))
+            .map(|s| s.chars().count())
+            .unwrap_or(0);
+        let char_w = cx.theme().mono_font_size * 0.6;
+        let bounds = state.input_bounds();
+        let scroll = state.scroll_offset();
+        let origin = point(
+            bounds.origin.x + scroll.x + char_w * col as f32,
+            bounds.origin.y + scroll.y + line_height * line as f32,
+        );
+        Some(ColumnDropCaret {
+            offset,
+            origin,
+            height: line_height,
+        })
+    }
+
+    fn on_columns_drag_move(
+        &mut self,
+        event: &DragMoveEvent<DraggedColumns>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pos = event.event.position;
+        let caret = if event.bounds.contains(&pos) {
+            let offset = self.offset_at_position(pos, cx);
+            self.caret_for_offset(offset, cx)
+        } else {
+            None
+        };
+        if self.column_drop_caret.as_ref().map(|c| (c.offset, c.origin))
+            != caret.as_ref().map(|c| (c.offset, c.origin))
+        {
+            self.column_drop_caret = caret;
+            cx.notify();
+        }
+    }
+
+    fn on_columns_dropped(
+        &mut self,
+        dropped: &DraggedColumns,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let offset = self
+            .column_drop_caret
+            .as_ref()
+            .map(|c| c.offset)
+            .unwrap_or_else(|| self.offset_at_position(window.mouse_position(), cx));
+        self.column_drop_caret = None;
+        if dropped.names.is_empty() {
+            cx.notify();
+            return;
+        }
+        let text = if dropped.names.len() == 1 {
+            dropped.names[0].to_string()
+        } else {
+            dropped
+                .names
+                .iter()
+                .map(|n| n.as_ref())
+                .collect::<Vec<_>>()
+                .join(",\n")
+        };
+        let n = dropped.names.len();
+        self.editor.update(cx, |editor, cx| {
+            editor.set_selected_range(offset..offset, cx);
+            editor.insert(text.as_str(), window, cx);
+            let end = offset + text.len();
+            editor.set_selected_range(end..end, cx);
+            editor.focus(window, cx);
+        });
+        self.refresh_outline(window, cx);
+        self.set_status(
+            if n == 1 {
+                format!("已插入列名 {}", dropped.names[0])
+            } else {
+                format!("已插入 {n} 个列名")
+            },
+            cx,
+        );
+    }
+
+    fn on_table_dropped(&mut self, dropped: &DraggedTable, window: &mut Window, cx: &mut Context<Self>) {
+        let position = window.mouse_position();
+        let line = self.line_at(position, cx);
+        let this = cx.entity().downgrade();
+        let menu = PopupMenu::build(window, cx, |mut menu, _, _| {
+            let target = qualified_table(dropped.config.kind, &dropped.database, &dropped.table);
+            for template in Template::ALL {
+                let label = match template {
+                    Template::Select => format!("SELECT * FROM {target}"),
+                    Template::Insert => format!("INSERT INTO {target}"),
+                    Template::Update => format!("UPDATE {target}"),
+                    Template::Delete => format!("DELETE FROM {target}"),
+                    Template::Name => "插入表名".into(),
+                };
+                if template == Template::Name {
+                    menu = menu.separator();
+                }
+                let (this, dropped) = (this.clone(), dropped.clone());
+                menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                    _ = this.update(cx, |editor, cx| {
+                        editor.insert_template(template, &dropped, line, window, cx)
+                    });
+                }));
+            }
+            menu
+        });
+        menu.focus_handle(cx).focus(window, cx);
+        let dismiss = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, _, cx| {
+            this.drop_menu = None;
+            cx.notify();
+        });
+        self.drop_menu = Some(DropMenu {
+            menu,
+            position,
+            _dismiss: dismiss,
+        });
+        cx.notify();
+    }
+
+    fn insert_template(
+        &mut self,
+        template: Template,
+        dropped: &DraggedTable,
+        line: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let DraggedTable { config, database, table } = dropped.clone();
+        if !template.needs_columns() {
+            let sql = table_statement(template, config.kind, &database, &table, &[]);
+            self.insert_at_line(line, &sql, window, cx);
+            return;
+        }
+        self.set_status(format!("正在读取 {table} 的列…"), cx);
+        let kind = config.kind;
+        let columns = cx.background_spawn(db::table_columns(config, database.to_string(), table.to_string()));
+        self.columns_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let columns = columns.await;
+            _ = this.update_in(cx, |this, window, cx| {
+                this.columns_task = None;
+                let (columns, status) = match columns {
+                    Ok(columns) if !columns.is_empty() => (
+                        columns.into_iter().map(|c| c.name).collect::<Vec<_>>(),
+                        None,
+                    ),
+                    Ok(_) => (Vec::new(), Some(format!("未读取到 {table} 的列，已使用占位符"))),
+                    Err(error) => (Vec::new(), Some(format!("读取 {table} 的列失败：{error}"))),
+                };
+                let sql = table_statement(template, kind, &database, &table, &columns);
+                this.insert_at_line(line, &sql, window, cx);
+                if let Some(status) = status {
+                    this.set_status(status, cx);
+                }
+            });
+        }));
+    }
+
+    /// Inserts `sql` on `line` when it is blank, otherwise on a new line after it.
+    fn insert_at_line(&mut self, line: usize, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |editor, cx| {
+            let text = editor.value();
+            let (offset, blank) = line_end(&text, line);
+            let insert = if blank { sql.to_string() } else { format!("\n{sql}") };
+            editor.set_selected_range(offset..offset, cx);
+            editor.insert(insert.as_str(), window, cx);
+            let end = offset + insert.len();
+            editor.set_selected_range(end - sql.len()..end, cx);
+            editor.focus(window, cx);
+        });
+        self.refresh_outline(window, cx);
+        self.set_status("已插入 SQL，按需修改 ? 与 <条件> 后运行", cx);
+    }
+
+    fn tool_button(
+        id: &'static str,
+        icon: IconName,
+        label: &'static str,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Button {
+        Button::new(id)
+            .ghost()
+            .small()
+            .icon(Icon::new(icon))
+            .label(label)
+            .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
+    }
+
+    pub fn is_editor_fullscreen(&self) -> bool {
+        self.editor_fullscreen
+    }
+
+    /// Clears the column-drag insert bar (e.g. after Esc cancels the drag).
+    pub fn clear_column_drop_caret(&mut self, cx: &mut Context<Self>) {
+        if self.column_drop_caret.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn toggle_editor_fullscreen(&mut self, cx: &mut Context<Self>) {
+        self.editor_fullscreen = !self.editor_fullscreen;
+        cx.emit(SqlEditorEvent::ToggleFullscreen);
+        cx.notify();
+    }
+
+    pub fn exit_editor_fullscreen(&mut self, cx: &mut Context<Self>) {
+        if !self.editor_fullscreen {
+            return;
+        }
+        self.editor_fullscreen = false;
+        cx.emit(SqlEditorEvent::ToggleFullscreen);
+        cx.notify();
+    }
+}
+
+/// The edit toggling `-- ` comments on the lines touched by `selection`: the range to
+/// replace, its replacement and the selection afterwards. A selection ending at the start
+/// of a line leaves that line alone. Comments go at the smallest indent of the non-blank
+/// lines; blank lines are skipped unless all lines are blank.
+fn toggle_comment_edit(text: &str, selection: Range<usize>) -> (Range<usize>, String, Range<usize>) {
+    let line_start = |at: usize| text[..at].rfind('\n').map_or(0, |i| i + 1);
+    let last = if selection.end > selection.start && selection.end == line_start(selection.end) {
+        selection.end - 1
+    } else {
+        selection.end
+    };
+    let start = line_start(selection.start);
+    let end = text[last..].find('\n').map_or(text.len(), |i| last + i);
+    let lines: Vec<&str> = text[start..end].split('\n').collect();
+
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let code: Vec<&str> = lines.iter().copied().filter(|l| !l.trim().is_empty()).collect();
+    let uncomment = !code.is_empty() && code.iter().all(|l| l.trim_start().starts_with("--"));
+    let column = code.iter().map(|l| indent(l)).min().unwrap_or(0);
+
+    // Per line: where the change happens and how many bytes it adds (or removes).
+    let mut edits = Vec::with_capacity(lines.len());
+    let replaced: Vec<String> = lines
+        .iter()
+        .map(|line| {
+            if uncomment {
+                let at = indent(line);
+                let marker = if line[at..].starts_with("-- ") { 3 } else { 2 };
+                if line.trim().is_empty() {
+                    edits.push((at, 0isize));
+                    return line.to_string();
+                }
+                edits.push((at, -(marker as isize)));
+                format!("{}{}", &line[..at], &line[at + marker..])
+            } else if code.is_empty() || !line.trim().is_empty() {
+                edits.push((column, 3));
+                format!("{}-- {}", &line[..column], &line[column..])
+            } else {
+                edits.push((0, 0));
+                line.to_string()
+            }
+        })
+        .collect();
+    let replacement = replaced.join("\n");
+
+    let selection = if selection.is_empty() {
+        let (at, delta) = edits[0];
+        let col = selection.start - start;
+        let col = match delta {
+            d if d >= 0 && col >= at => col + d as usize,
+            d if d < 0 && col >= at => at.max((col as isize + d) as usize),
+            _ => col,
+        };
+        start + col..start + col
+    } else {
+        start..start + replacement.len()
+    };
+    (start..end, replacement, selection)
+}
+
+/// Status-bar cursor text: `line:column`, plus selection size when `selection` is set.
+fn format_cursor_label(line: usize, column: usize, selection: Option<&str>) -> String {
+    let Some(selected) = selection else {
+        return format!("{line}:{column}");
+    };
+    let characters = selected.chars().count();
+    let lines = selected.chars().filter(|&c| c == '\n').count() + 1;
+    let line_unit = if lines == 1 { "line" } else { "lines" };
+    let char_unit = if characters == 1 {
+        "character"
+    } else {
+        "characters"
+    };
+    format!("{line}:{column} ({lines} {line_unit}, {characters} {char_unit})")
+}
+
+/// The range of `text` to replace and its replacement for appending `sql` as a new
+/// statement: trailing whitespace gives way to a blank line, and an unterminated last
+/// statement gets its `;` first (on its own line if the text ends in a line comment).
+fn append_edit(text: &str, sql: &str) -> (Range<usize>, String) {
+    let end = text.trim_end().len();
+    if end == 0 {
+        return (0..text.len(), sql.to_string());
+    }
+    let unterminated = split_statements(text).last().is_some_and(|range| {
+        let statement = &text[range.clone()];
+        !statement.trim_end().ends_with(';') && !executable_statements(statement).is_empty()
+    });
+    let last_line = text[..end].rsplit('\n').next().unwrap_or_default();
+    let terminator = match unterminated {
+        false => "",
+        true if last_line.contains("--") || last_line.contains('#') => "\n;",
+        true => ";",
+    };
+    (end..text.len(), format!("{terminator}\n\n{sql}"))
+}
+
+/// Offset of the end of `line` (clamped to the last line) and whether that line is blank.
+fn line_end(text: &str, line: usize) -> (usize, bool) {
+    let (start, content) = line_start_content(text, line);
+    (start + content.len(), content.trim().is_empty())
+}
+
+/// Start byte offset and content of `line` (clamped to the last line).
+fn line_start_content(text: &str, line: usize) -> (usize, &str) {
+    let mut start = 0;
+    for (ix, content) in text.split('\n').enumerate() {
+        let end = start + content.len();
+        if ix == line || end == text.len() {
+            return (start, content);
+        }
+        start = end + 1;
+    }
+    (text.len(), "")
+}
+
+/// Line index and start byte offset containing `offset`.
+fn line_index_at_offset(text: &str, offset: usize) -> (usize, usize) {
+    let offset = offset.min(text.len());
+    let mut start = 0;
+    for (ix, content) in text.split('\n').enumerate() {
+        let end = start + content.len();
+        if offset <= end || end == text.len() {
+            return (ix, start);
+        }
+        start = end + 1;
+    }
+    (0, 0)
+}
+
+impl Render for SqlEditor {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let gutter = Gutter::measure(&self.outline, window, cx);
+        let theme = cx.theme();
+        let (border, muted, success) = (theme.border, theme.muted_foreground, theme.success);
+        let (radius, label_bg) = (theme.radius, theme.muted);
+        let fullscreen = self.editor_fullscreen;
+
+        // Framed by the workspace's tab card.
+        v_flex()
+            .size_full()
+            .overflow_hidden()
+            .key_context(KEY_CONTEXT)
+            .on_action(cx.listener(|this, _: &ToggleEditorFullscreen, _, cx| {
+                this.toggle_editor_fullscreen(cx);
+            }))
+            .child(
+                h_flex()
+                    .px_2()
+                    .py_1p5()
+                    .gap_1()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        Self::tool_button("run", IconName::Play, "运行", cx, |_, _, cx| {
+                            cx.emit(SqlEditorEvent::Run)
+                        })
+                        .text_color(success),
+                    )
+                    .child(Self::tool_button(
+                        "format",
+                        IconName::WandSparkles,
+                        "格式化",
+                        cx,
+                        Self::format_selection,
+                    ))
+                    .child(Self::tool_button(
+                        "check",
+                        IconName::CircleCheck,
+                        "检查",
+                        cx,
+                        |_, _, cx| cx.emit(SqlEditorEvent::Check),
+                    ))
+                    .child(
+                        div().flex_1(), // pushes the fullscreen control to the right
+                    )
+                    .child(
+                        Button::new("sql-editor-fullscreen")
+                            .ghost()
+                            .with_size(px(22.))
+                            .p_0()
+                            .icon(if fullscreen {
+                                minimize_icon(muted)
+                            } else {
+                                maximize_icon(muted)
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_editor_fullscreen(cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .on_action(cx.listener(Self::toggle_comment))
+                    .on_action(cx.listener(|_, _: &SaveSql, _, cx| cx.emit(SqlEditorEvent::Save)))
+                    .on_action(cx.listener(|_, _: &RunStatement, _, cx| {
+                        cx.emit(SqlEditorEvent::RunStatement)
+                    }))
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    // Leaves exactly EDITOR_GAP between the gutter and the text.
+                    .pl(gutter.width + EDITOR_GAP - EDITOR_TEXT_INSET)
+                    .child(Editor::new(&self.editor).bordered(false).size_full())
+                    .child(gutter.render(
+                        self.editor.clone(),
+                        self.outline.clone(),
+                        {
+                            let run = cx.listener(|_, _: &(), _, cx| cx.emit(SqlEditorEvent::RunStatement));
+                            move |window: &mut Window, cx: &mut App| run(&(), window, cx)
+                        },
+                    ))
+                    .drag_over::<DraggedTable>(|style, _, _, cx| style.bg(cx.theme().drop_target))
+                    .on_drop(cx.listener(Self::on_table_dropped))
+                    .drag_over::<DraggedColumns>(|style, _, _, cx| style.bg(cx.theme().drop_target))
+                    .on_drag_move(cx.listener(Self::on_columns_drag_move))
+                    .on_drop(cx.listener(Self::on_columns_dropped)),
+            )
+            .children(self.column_drop_caret.as_ref().map(|caret| {
+                deferred(
+                    anchored().position(caret.origin).child(
+                        div()
+                            .w(px(2.))
+                            .h(caret.height)
+                            .bg(cx.theme().foreground),
+                    ),
+                )
+                .with_priority(1)
+            }))
+            .children(self.drop_menu.as_ref().map(|drop| {
+                deferred(
+                    anchored()
+                        .position(drop.position)
+                        .snap_to_window_with_margin(px(8.))
+                        .child(drop.menu.clone()),
+                )
+                .with_priority(1)
+            }))
+            .when(!self.variables.is_empty(), |this| {
+                this.child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .border_t_1()
+                        .border_color(border)
+                        .children(self.variables.iter().map(|var| {
+                            h_flex()
+                                .items_stretch()
+                                .w(px(VARIABLE_INPUT_WIDTH))
+                                .border_1()
+                                .border_color(border)
+                                .rounded(radius)
+                                .overflow_hidden()
+                                .child(
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .px_2()
+                                        .bg(label_bg)
+                                        .border_r_1()
+                                        .border_color(border)
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(var.name.clone()),
+                                )
+                                .child(
+                                    Input::new(&var.input)
+                                        .small()
+                                        .cleanable(true)
+                                        .bordered(false)
+                                        .focus_bordered(false)
+                                        .flex_1(),
+                                )
+                        })),
+                )
+            })
+            .child(
+                h_flex()
+                    .px_3()
+                    .py_1()
+                    .border_t_1()
+                    .border_color(border)
+                    .text_xs()
+                    .text_color(muted)
+                    .child(selectable_text("editor-status", &self.status).text_xs()),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{append_edit, format_cursor_label, line_end, toggle_comment_edit};
+
+    #[test]
+    fn cursor_label_reports_selection_size() {
+        assert_eq!(format_cursor_label(18, 1, None), "18:1");
+        assert_eq!(
+            format_cursor_label(18, 1, Some("hello")),
+            "18:1 (1 line, 5 characters)"
+        );
+        assert_eq!(
+            format_cursor_label(18, 1, Some("a")),
+            "18:1 (1 line, 1 character)"
+        );
+        assert_eq!(
+            format_cursor_label(18, 1, Some("one\ntwo\nthree\nfour\nfive\nsix\nseven")),
+            "18:1 (7 lines, 33 characters)"
+        );
+    }
+
+    fn toggle(text: &str, selection: std::ops::Range<usize>) -> (String, std::ops::Range<usize>) {
+        let (range, replacement, selection) = toggle_comment_edit(text, selection);
+        let mut out = text.to_string();
+        out.replace_range(range, &replacement);
+        (out, selection)
+    }
+
+    #[test]
+    fn toggles_the_caret_line() {
+        let text = "SELECT 1;\n  SELECT 2;\nSELECT 3;";
+        let caret = text.find("2;").unwrap();
+        let (commented, at) = toggle(text, caret..caret);
+        assert_eq!(commented, "SELECT 1;\n  -- SELECT 2;\nSELECT 3;");
+        assert_eq!(&commented[at.start..at.start + 2], "2;");
+        let (back, at) = toggle(&commented, at);
+        assert_eq!(back, text);
+        assert_eq!(at, caret..caret);
+        assert_eq!(toggle("--x", 3..3), ("x".to_string(), 1..1));
+    }
+
+    #[test]
+    fn toggles_the_selected_lines_at_their_smallest_indent() {
+        let text = "BEGIN;\n  DELETE FROM t\n\n    WHERE id = 1;\nCOMMIT;";
+        let from = text.find("ELETE").unwrap();
+        let to = text.find("COMMIT").unwrap();
+        let (commented, selection) = toggle(text, from..to);
+        assert_eq!(commented, "BEGIN;\n  -- DELETE FROM t\n\n  --   WHERE id = 1;\nCOMMIT;");
+        assert_eq!(&commented[selection.clone()], "  -- DELETE FROM t\n\n  --   WHERE id = 1;");
+        let (back, _) = toggle(&commented, selection);
+        assert_eq!(back, text);
+    }
+
+    #[test]
+    fn mixed_lines_get_commented() {
+        let text = "-- note\nSELECT 1;";
+        let (out, _) = toggle(text, 0..text.len());
+        assert_eq!(out, "-- -- note\n-- SELECT 1;");
+        assert_eq!(toggle("", 0..0).0, "-- ");
+    }
+
+    #[test]
+    fn appends_as_a_separate_statement() {
+        let sql = "SELECT * FROM t LIMIT 100;";
+        assert_eq!(append_edit("", sql), (0..0, sql.to_string()));
+        assert_eq!(append_edit(" \n ", sql), (0..3, sql.to_string()));
+        assert_eq!(
+            append_edit("SELECT 1;\n\n", sql),
+            (9..11, format!("\n\n{sql}"))
+        );
+        assert_eq!(append_edit("SELECT 1", sql), (8..8, format!(";\n\n{sql}")));
+        assert_eq!(
+            append_edit("SELECT 1 -- one\n", sql),
+            (15..16, format!("\n;\n\n{sql}"))
+        );
+        assert_eq!(append_edit("SELECT 1;\n-- note", sql), (17..17, format!("\n\n{sql}")));
+    }
+
+    #[test]
+    fn line_end_finds_line_and_blankness() {
+        let text = "SELECT 1;\n\n  \nSELECT 2;";
+        assert_eq!(line_end(text, 0), (9, false));
+        assert_eq!(line_end(text, 1), (10, true));
+        assert_eq!(line_end(text, 2), (13, true));
+        assert_eq!(line_end(text, 3), (text.len(), false));
+        assert_eq!(line_end(text, 99), (text.len(), false));
+        assert_eq!(line_end("", 5), (0, true));
+        assert_eq!(line_end("a\n", 7), (2, true));
+    }
+}

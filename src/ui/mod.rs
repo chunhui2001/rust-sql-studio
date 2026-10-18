@@ -1,0 +1,209 @@
+pub mod brand;
+pub mod connection_dialog;
+pub mod ddl_panel;
+pub mod dialog_center;
+pub mod history_panel;
+pub mod saved_sql_panel;
+pub mod object_tree;
+pub mod resize_grip;
+pub mod result_grid;
+pub mod result_panel;
+pub mod row_details;
+pub mod row_editor;
+pub mod sql_editor;
+pub mod statement_gutter;
+pub mod table_drag;
+pub mod table_list;
+pub mod terminal_panel;
+pub mod theme;
+pub mod workspace;
+
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, StyledExt as _,
+    text::{SelectionFormat, TextView, TextViewStyle},
+    v_flex,
+};
+use gpui_kit::*;
+
+use crate::ui::table_list::match_ranges;
+use crate::ui::theme as ui_theme;
+
+/// Same as kit `copy`, but stroke-width 1 (one px thinner).
+const COPY_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>"#;
+/// Lucide Maximize2 / Minimize2, stroke-width 1.
+const MAXIMIZE_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" x2="14" y1="3" y2="10"/><line x1="3" x2="10" y1="21" y2="14"/></svg>"#;
+const MINIMIZE_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" x2="21" y1="10" y2="3"/><line x1="3" x2="10" y1="21" y2="14"/></svg>"#;
+/// Primary-key marker: badge width = 2×letter(7) + side pads(5+5) = 24; viewBox 31×24 → ~15.5×12.
+const KEY_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="31" height="24" viewBox="0 0 31 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="24" height="17" rx="4"/><path d="M8.5 8v9"/><path d="M8.5 8h4a2.5 2.5 0 0 1 0 5H8.5"/><path d="M15.5 8v9"/><path d="m15.5 12.5 7-4.5"/><path d="m15.5 12.5 7 4.5"/></svg>"#;
+/// Unique-constraint marker: rounded badge with letter U (shape ≠ key).
+const UNIQUE_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="17" height="17" rx="4"/><path d="M8.5 8v5.5a3.5 3.5 0 0 0 7 0V8"/></svg>"#;
+
+/// Copy-button glyph with a thinner stroke; color comes from the button (`muted` → `foreground` on hover).
+pub fn copy_icon() -> Icon {
+    Icon::default().data(COPY_ICON)
+}
+
+/// Panel maximize/minimize glyphs with a thinner stroke.
+pub fn thin_icon(svg: &'static [u8], color: Hsla) -> Icon {
+    Icon::default().data(svg).text_color(color)
+}
+
+pub fn maximize_icon(color: Hsla) -> Icon {
+    thin_icon(MAXIMIZE_ICON, color)
+}
+
+pub fn minimize_icon(color: Hsla) -> Icon {
+    thin_icon(MINIMIZE_ICON, color)
+}
+
+pub fn key_icon(color: Hsla) -> Icon {
+    // Same height as unique (12); width ∝ 2 letters + side padding (31/24 × 12).
+    thin_icon(KEY_ICON, color).w(px(15.5)).h(px(12.))
+}
+
+pub fn unique_icon(color: Hsla) -> Icon {
+    thin_icon(UNIQUE_ICON, color)
+}
+
+/// Rounded, bordered container used by every panel in the workspace.
+pub fn card(cx: &App) -> Div {
+    let theme = cx.theme();
+    v_flex()
+        .size_full()
+        .overflow_hidden()
+        .border_1()
+        .border_color(theme.border)
+        .rounded(theme.radius_lg)
+        .bg(theme.background)
+}
+
+pub fn card_title(title: impl Into<SharedString>) -> Div {
+    div()
+        .px_3()
+        .pt_3()
+        .pb_2()
+        .text_base()
+        .font_semibold()
+        .child(title.into())
+}
+
+/// Dialog title bar: soft gray bg + bottom border, full-bleed under DialogTitle paddings.
+/// Pair with `.pt_0().overflow_hidden()` on the dialog so the bar meets the top edge.
+pub fn dialog_title(title: impl Into<SharedString>, cx: &App) -> Div {
+    let theme = cx.theme();
+    div()
+        .ml(-px(16.))
+        .mr(-px(16.))
+        .pl(px(16.))
+        .pr(px(40.))
+        .py(px(12.))
+        .bg(theme.muted)
+        .border_b_1()
+        .border_color(theme.border)
+        .rounded_tl(theme.radius_lg)
+        .rounded_tr(theme.radius_lg)
+        .text_base()
+        .font_semibold()
+        .child(title.into())
+}
+
+/// Plain text that can be selected and copied with the mouse.
+pub fn selectable_text(id: impl Into<ElementId>, text: &str) -> TextView {
+    TextView::markdown(id, plain_markdown(text))
+        .selectable(true)
+        .selection_format(SelectionFormat::Plain)
+}
+
+/// Selectable text; when `query` is non-empty, matches are highlighted (inline code style).
+pub fn selectable_highlighted_text(
+    id: impl Into<ElementId>,
+    text: &str,
+    query: &str,
+) -> TextView {
+    let view = TextView::markdown(id, highlighted_markdown(text, query))
+        .selectable(true)
+        .selection_format(SelectionFormat::Plain);
+    if query.is_empty() {
+        return view;
+    }
+    view.style(TextViewStyle::default().inline_code(HighlightStyle {
+        color: Some(ui_theme::filter_match_text()),
+        background_color: Some(ui_theme::filter_match_background()),
+        font_weight: Some(FontWeight::SEMIBOLD),
+        ..Default::default()
+    }))
+}
+
+/// Selectable text with a brief foreground-color flash (copy feedback).
+/// Color only — same markdown/plain layout as [`selectable_text`], no bg or size change.
+pub fn selectable_flash_text(id: impl Into<ElementId>, text: &str) -> TextView {
+    TextView::markdown(id, plain_markdown(text))
+        .selectable(true)
+        .selection_format(SelectionFormat::Plain)
+        .text_color(ui_theme::filter_match_text())
+}
+
+/// Markdown that renders `text` verbatim: punctuation escaped, line breaks kept.
+fn plain_markdown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 2);
+    for ch in text.chars() {
+        match ch {
+            '\n' => out.push_str("  \n"),
+            c if c.is_ascii_punctuation() => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Escaped markdown with `query` matches wrapped in inline code for highlight styling.
+fn highlighted_markdown(text: &str, query: &str) -> String {
+    let ranges = match_ranges(text, query);
+    if ranges.is_empty() {
+        return plain_markdown(text);
+    }
+    let mut out = String::with_capacity(text.len() * 2);
+    let mut last = 0;
+    for range in ranges {
+        if last < range.start {
+            out.push_str(&plain_markdown(&text[last..range.start]));
+        }
+        // Inline code: strip backticks so the fence stays closed.
+        let piece = text[range.clone()].replace('`', "");
+        out.push('`');
+        out.push_str(&piece);
+        out.push('`');
+        last = range.end;
+    }
+    if last < text.len() {
+        out.push_str(&plain_markdown(&text[last..]));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{highlighted_markdown, plain_markdown};
+
+    #[test]
+    fn escapes_markdown_syntax() {
+        assert_eq!(
+            plain_markdown("error *1045*: user_name 'root'@`x`\nnext"),
+            "error \\*1045\\*\\: user\\_name \\'root\\'\\@\\`x\\`  \nnext"
+        );
+    }
+
+    #[test]
+    fn wraps_matches_in_inline_code() {
+        assert_eq!(highlighted_markdown("order_no", "no"), "order\\_`no`");
+        assert_eq!(highlighted_markdown("order_no", ""), "order\\_no");
+    }
+}
+
+/// `sql` on one line, its runs of whitespace (newlines included) collapsed to a space.
+pub fn one_line(sql: &str) -> String {
+    sql.split_whitespace().collect::<Vec<_>>().join(" ")
+}
