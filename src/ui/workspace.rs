@@ -2,7 +2,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
-    combobox::{Combobox, ComboboxState},
+    combobox::{Combobox, ComboboxEvent, ComboboxState},
     h_flex, h_resizable, resizable_panel,
     searchable_list::SearchableVec,
     tab::{Tab, TabBar},
@@ -124,33 +124,34 @@ impl Workspace {
         let subscriptions = vec![
             // Cursor moves notify the editor; keep the status bar's line:column in sync.
             cx.observe(&editor, |_, _, cx| cx.notify()),
-            cx.observe_in(&connection_picker, window, |this, picker, window, cx| {
-                let selected = picker
-                    .read(cx)
-                    .selected_values()
-                    .first()
-                    .map(ToString::to_string);
-                if let Some(selected) = selected
-                    && this.active_connection.as_deref() != Some(selected.as_str())
-                {
-                    this.activate_connection(selected, window, cx);
-                }
-            }),
-            cx.observe_in(&database_picker, window, |this, picker, _, cx| {
-                let selected = picker
-                    .read(cx)
-                    .selected_values()
-                    .first()
-                    .map(ToString::to_string);
-                if let (Some(connection), Some(database)) =
-                    (this.active_connection.clone(), selected)
-                    && this.selected_database.as_ref().is_none_or(|selected| {
-                        selected.config.name != connection || selected.database.as_ref() != database
-                    })
-                {
-                    this.select_connection_database(connection, database, cx);
-                }
-            }),
+            cx.subscribe_in(
+                &connection_picker,
+                window,
+                |this, _, event: &ComboboxEvent<SearchableVec<SharedString>>, window, cx| {
+                    if let ComboboxEvent::Change(values) = event
+                        && let Some(name) = values.first()
+                        && this.active_connection.as_deref() != Some(name.as_ref())
+                    {
+                        this.activate_connection(name.to_string(), window, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &database_picker,
+                window,
+                |this, _, event: &ComboboxEvent<SearchableVec<SharedString>>, _, cx| {
+                    if let ComboboxEvent::Change(values) = event
+                        && let (Some(connection), Some(database)) =
+                            (this.active_connection.clone(), values.first())
+                        && this.selected_database.as_ref().is_none_or(|selected| {
+                            selected.config.name != connection
+                                || selected.database.as_ref() != database.as_ref()
+                        })
+                    {
+                        this.select_connection_database(connection, database.to_string(), cx);
+                    }
+                },
+            ),
             cx.subscribe(&ddl, |this, _, event: &DdlPanelEvent, cx| match event {
                 DdlPanelEvent::Close => {
                     this.detail_open = false;
@@ -312,6 +313,15 @@ impl Workspace {
                     }
                     ObjectTreeEvent::ConnectionDatabasesChanged { name, databases } => {
                         if this.active_connection.as_deref() == Some(name.as_ref()) {
+                            if databases.is_empty()
+                                && this
+                                    .selected_database
+                                    .as_ref()
+                                    .is_some_and(|selected| selected.config.name == name.as_ref())
+                            {
+                                this.selected_database = None;
+                                cx.notify();
+                            }
                             this.update_database_picker(databases.clone(), None, window, cx);
                         }
                     }
@@ -400,10 +410,10 @@ impl Workspace {
             picker.set_selected_values(&[connection_value], window, cx)
         });
         let databases = self.object_tree.read(cx).databases_for_connection(&name);
-        if let Some(database) = databases.first() {
+        if let Some(database) = databases.first().cloned() {
             self.update_database_picker(databases, Some(database.clone()), window, cx);
             self.object_tree
-                .update(cx, |tree, cx| tree.select_database(&name, database, cx));
+                .update(cx, |tree, cx| tree.select_database(&name, &database, cx));
         } else {
             self.update_database_picker(Vec::new(), None, window, cx);
             self.object_tree
@@ -443,7 +453,12 @@ impl Workspace {
         }
         self.connection_picker.update(cx, |picker, cx| {
             picker.set_items(
-                SearchableVec::new(names.into_iter().map(Into::into).collect()),
+                SearchableVec::new(
+                    names
+                        .into_iter()
+                        .map(SharedString::from)
+                        .collect::<Vec<_>>(),
+                ),
                 window,
                 cx,
             );

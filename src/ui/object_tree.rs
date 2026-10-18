@@ -96,7 +96,6 @@ pub enum ObjectTreeEvent {
 
 #[derive(Clone)]
 pub struct SelectedDatabase {
-    pub source: SharedString,
     pub database: SharedString,
     pub config: ConnectionConfig,
 }
@@ -148,13 +147,6 @@ pub struct ObjectTree {
 impl EventEmitter<ObjectTreeEvent> for ObjectTree {}
 
 impl ObjectTree {
-    pub fn connection_configs(&self) -> Vec<ConnectionConfig> {
-        self.connections
-            .iter()
-            .map(|conn| conn.config.clone())
-            .collect()
-    }
-
     pub fn databases_for_connection(&self, name: &str) -> Vec<String> {
         self.connections
             .iter()
@@ -226,7 +218,6 @@ impl ObjectTree {
         self.tree_selection = Some(item_id);
         self.rebuild(cx);
         cx.emit(ObjectTreeEvent::DatabaseSelected(Some(SelectedDatabase {
-            source: config.name.clone().into(),
             database,
             config,
         })));
@@ -409,7 +400,6 @@ impl ObjectTree {
         {
             self.selected_database = Some(item.id.clone());
             cx.emit(ObjectTreeEvent::DatabaseSelected(Some(SelectedDatabase {
-                source: config.name.clone().into(),
                 database: item.label.clone(),
                 config,
             })));
@@ -861,7 +851,6 @@ impl ObjectTree {
                     if let Some(database) = label {
                         self.selected_database = Some(id.clone());
                         cx.emit(ObjectTreeEvent::DatabaseSelected(Some(SelectedDatabase {
-                            source: config.name.clone().into(),
                             database,
                             config,
                         })));
@@ -1207,6 +1196,12 @@ impl ObjectTree {
         conn.task = None;
         let store_id = conn.store_id;
         self.connect(id, cx);
+        cx.emit(ObjectTreeEvent::ConnectionsChanged(
+            self.connections
+                .iter()
+                .map(|conn| conn.config.name.clone())
+                .collect(),
+        ));
         if let (Some(store), Some(store_id)) = (self.store.clone(), store_id) {
             self.persist(
                 "保存连接",
