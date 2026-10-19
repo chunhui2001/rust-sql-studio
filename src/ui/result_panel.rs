@@ -1,10 +1,9 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::actions::Cancel;
+use gpui_kit::base::{TextSelection, actions::Cancel};
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Selectable as _, Sizable as _, StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
@@ -15,6 +14,7 @@ use gpui_kit::component::{
     scroll::{Scrollbar, ScrollbarMode},
     tab::{Tab, TabBar},
     table::{ColumnSort, DataTable, TableEvent, TableState},
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -38,7 +38,7 @@ const EYE_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" h
 
 actions!(
     result_panel,
-    [OpenResultFilters, ToggleTableFullscreen, ReloadResults]
+    [OpenResultFilters, ToggleTableFullscreen, ReloadResults, SelectAllRows]
 );
 
 /// Key context while the result table (or its filter boxes) can receive shortcuts.
@@ -58,7 +58,6 @@ const COLUMNS_PANEL_MAX: Pixels = px(480.);
 /// Same as kit icons, but stroke-width 1 (one px thinner).
 const SEARCH_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/></svg>"#;
 const RELOAD_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>"#;
-const TRASH_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/></svg>"#;
 const COLUMNS_2_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M12 3v18"/></svg>"#;
 const DOWNLOAD_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V3"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/></svg>"#;
 
@@ -140,27 +139,28 @@ pub struct ResultSource {
 pub struct EditRowRequest {
     pub source: Option<ResultSource>,
     pub columns: Vec<String>,
-    pub row: Vec<CellValue>,
+    /// One or more rows to delete (multi-select).
+    pub rows: Vec<Vec<CellValue>>,
 }
 
-/// Double-clicked a result cell for in-place editing.
-pub struct EditCellRequest {
+/// Save from the row-details dialog (one or more column changes).
+pub struct SaveRowRequest {
     pub source: Option<ResultSource>,
     pub columns: Vec<String>,
     pub row: Vec<CellValue>,
     pub row_ix: usize,
-    /// Index into `columns` / the data row (not the table's row-number column).
-    pub col_ix: usize,
+    /// `(column name, new value)`; `None` value means SQL NULL.
+    pub changes: Vec<(String, Option<String>)>,
+    /// Open row-details dialog body; failures are shown here instead of closing.
+    pub details: WeakEntity<RowDetails>,
 }
 
 pub enum ResultPanelEvent {
-    /// A data cell was double-clicked.
-    EditCell(EditCellRequest),
-    /// 「删除该行」 was chosen on a row.
+    /// 「删除」 was chosen for the selected row(s).
     DeleteRow(EditRowRequest),
-    /// 「重新执行查询」 was chosen; re-run the result set's query (full rebuild).
-    Refresh,
-    /// Toolbar reload: re-run the query and update rows in place, keeping COLUMNS checks.
+    /// Row-details「保存」: multi-column UPDATE for one row.
+    SaveRow(SaveRowRequest),
+    /// Re-run the result query and update rows in place (keeps COLUMNS / fullscreen).
     Reload,
     /// Table fullscreen toggled; Workspace should re-layout.
     ToggleFullscreen,
@@ -208,12 +208,18 @@ pub struct ResultPanel {
     /// Result table fills the workspace content area.
     table_fullscreen: bool,
     cell_menu: Option<CellContextMenu>,
+    /// Owns ResultTable shortcuts without focusing DataTable (avoids keyboard focus ring).
+    result_table_focus: FocusHandle,
 }
 
 impl EventEmitter<ResultPanelEvent> for ResultPanel {}
 
 impl ResultPanel {
-    pub fn new(history: Entity<HistoryPanel>, saved: Entity<SavedSqlPanel>) -> Self {
+    pub fn new(
+        history: Entity<HistoryPanel>,
+        saved: Entity<SavedSqlPanel>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             active: ResultTab::default(),
             history,
@@ -226,6 +232,7 @@ impl ResultPanel {
             sql_copied_flash: false,
             table_fullscreen: false,
             cell_menu: None,
+            result_table_focus: cx.focus_handle(),
         }
     }
 
@@ -237,9 +244,8 @@ impl ResultPanel {
     fn toggle_table_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.table_fullscreen = !self.table_fullscreen;
         // TabBar / layout remount leave focus outside ResultTable; restore so ⌘I etc. keep working.
-        if let Some(set) = &self.result_set {
-            let focus = set.table.focus_handle(cx);
-            window.focus(&focus, cx);
+        if self.result_set.is_some() {
+            window.focus(&self.result_table_focus, cx);
         }
         cx.emit(ResultPanelEvent::ToggleFullscreen);
         cx.notify();
@@ -278,28 +284,6 @@ impl ResultPanel {
     ) {
         let (columns, elapsed_ms) = (result.columns.len(), result.elapsed.as_millis());
         let panel = cx.entity().downgrade();
-        let on_delete = {
-            let panel = panel.clone();
-            move |row: Vec<CellValue>, _: &mut Window, cx: &mut App| {
-                _ = panel.update(cx, |this, cx| {
-                    let Some(set) = &this.result_set else {
-                        return;
-                    };
-                    let request = EditRowRequest {
-                        source: set.source.clone(),
-                        columns: set.table.read(cx).delegate().columns().to_vec(),
-                        row,
-                    };
-                    cx.emit(ResultPanelEvent::DeleteRow(request));
-                });
-            }
-        };
-        let on_refresh = {
-            let panel = panel.clone();
-            move |_: &mut Window, cx: &mut App| {
-                _ = panel.update(cx, |_, cx| cx.emit(ResultPanelEvent::Refresh));
-            }
-        };
         let on_sort = {
             let panel = panel.clone();
             move |col_ix: usize, sort: ColumnSort, window: &mut Window, cx: &mut App| {
@@ -308,7 +292,7 @@ impl ResultPanel {
                 });
             }
         };
-        let grid = ResultGrid::new(result, on_delete, on_refresh, on_sort);
+        let grid = ResultGrid::new(result, on_sort);
         // cell_selectable so double-click emits DoubleClickedCell (not only DoubleClickedRow).
         let table = cx.new(|cx| {
             TableState::new(grid, window, cx)
@@ -321,20 +305,12 @@ impl ResultPanel {
             window,
             |this, table, event: &TableEvent, window, cx| {
                 match event {
-                    TableEvent::DoubleClickedCell(row_ix, col_ix) => {
-                        this.request_edit_cell(table, *row_ix, *col_ix, cx)
-                    }
-                    TableEvent::DoubleClickedRow(row_ix) => {
-                        // Prefer the last selected cell's column; otherwise the first data column.
-                        let col_ix = table
-                            .read(cx)
-                            .selected_cell()
-                            .filter(|(r, _)| *r == *row_ix)
-                            .map(|(_, c)| c)
-                            .unwrap_or(1);
-                        this.request_edit_cell(table, *row_ix, col_ix, cx);
+                    TableEvent::DoubleClickedCell(row_ix, _)
+                    | TableEvent::DoubleClickedRow(row_ix) => {
+                        this.open_row_details(*row_ix, window, cx);
                     }
                     TableEvent::SelectRow(row_ix) => {
+                        TextSelection::clear(window, cx);
                         table.update(cx, |table, cx| {
                             if table.delegate_mut().on_row_selected(*row_ix) {
                                 cx.notify();
@@ -342,13 +318,20 @@ impl ResultPanel {
                         });
                     }
                     TableEvent::SelectCell(row_ix, _) => {
-                        // First click must select the whole row (table alone escalates only on re-click).
+                        // Shift/⌘ already handled in row mouse_down (`extending`).
+                        // Plain first click: select the whole row (table alone escalates only on re-click).
+                        TextSelection::clear(window, cx);
                         table.update(cx, |table, cx| {
-                            table.delegate_mut().select_single_row(*row_ix);
+                            let grid = table.delegate_mut();
+                            if std::mem::take(&mut grid.extending) {
+                                return;
+                            }
+                            grid.select_single_row(*row_ix);
                             cx.notify();
                         });
                     }
                     TableEvent::SelectColumn(_) | TableEvent::ClearSelection => {
+                        TextSelection::clear(window, cx);
                         table.update(cx, |table, cx| {
                             if table.delegate_mut().clear_multi_select() {
                                 cx.notify();
@@ -356,12 +339,30 @@ impl ResultPanel {
                         });
                     }
                     TableEvent::RightClickedCell(row_ix, col_ix) => {
+                        TextSelection::clear(window, cx);
                         table.update(cx, |table, cx| {
-                            table.delegate_mut().select_single_row(*row_ix);
-                            cx.notify();
+                            let grid = table.delegate_mut();
+                            if !grid.is_row_selected(*row_ix) {
+                                grid.select_single_row(*row_ix);
+                                cx.notify();
+                            }
                         });
-                        this.open_cell_menu(*row_ix, *col_ix, table, window, cx);
+                        this.open_table_menu(Some(*row_ix), table, window, cx);
+                        let _ = col_ix;
                     }
+                    TableEvent::RightClickedRow(Some(row_ix)) => {
+                        TextSelection::clear(window, cx);
+                        table.update(cx, |table, cx| {
+                            let grid = table.delegate_mut();
+                            if !grid.is_row_selected(*row_ix) {
+                                grid.select_single_row(*row_ix);
+                                cx.notify();
+                            }
+                        });
+                        this.open_table_menu(Some(*row_ix), table, window, cx);
+                    }
+                    // Also emitted on left-click selection; do not open a menu.
+                    TableEvent::RightClickedRow(None) => {}
                     _ => {}
                 }
             },
@@ -387,8 +388,10 @@ impl ResultPanel {
         self.sql_copied_flash = false;
         self.cell_menu = None;
         if let Some(source) = source {
-            self.load_primary_key(source, table, cx);
+            self.load_primary_key(source, table.clone(), cx);
         }
+        // Prefer ResultTable shortcuts without DataTable's keyboard focus-visible ring.
+        window.focus(&self.result_table_focus, cx);
         cx.notify();
     }
 
@@ -490,6 +493,7 @@ impl ResultPanel {
         &mut self,
         sql: &str,
         result: QueryResult,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(set) = &mut self.result_set else {
@@ -533,45 +537,19 @@ impl ResultPanel {
         self.message = None;
         self.active = ResultTab::ResultSet;
         self.sql_copied_flash = false;
+        window.focus(&self.result_table_focus, cx);
         cx.notify();
     }
 
-    fn request_edit_cell(
+    /// Table right-click menu: view row (when a row is targeted) + reload.
+    fn open_table_menu(
         &mut self,
-        table: &Entity<TableState<ResultGrid>>,
-        row_ix: usize,
-        table_col_ix: usize,
-        cx: &mut Context<Self>,
-    ) {
-        let grid = table.read(cx).delegate();
-        let Some(col_ix) = grid.table_to_data_col(table_col_ix) else {
-            return;
-        };
-        let Some(row) = grid.row(row_ix) else {
-            return;
-        };
-        cx.emit(ResultPanelEvent::EditCell(EditCellRequest {
-            source: self.result_set.as_ref().and_then(|set| set.source.clone()),
-            columns: grid.columns().to_vec(),
-            row: row.clone(),
-            row_ix,
-            col_ix,
-        }));
-    }
-
-    /// Cell right-click menu: view row, copy value, refresh query, delete row.
-    fn open_cell_menu(
-        &mut self,
-        row_ix: usize,
-        col_ix: usize,
+        row_ix: Option<usize>,
         table: &Entity<TableState<ResultGrid>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let position = window.mouse_position();
-        let grid = table.read(cx).delegate();
-        let copy_text = grid.clipboard_text(row_ix, col_ix);
-        let row = grid.row(row_ix).cloned();
         let panel = cx.entity().downgrade();
         let soft = |label: SharedString| {
             PopupMenuItem::element(move |_, cx| {
@@ -582,59 +560,70 @@ impl ResultPanel {
             })
         };
         let icon_color = cx.theme().foreground;
+        let grid = table.read(cx).delegate();
+        let mut rows = grid.selected_row_values();
+        if rows.is_empty() {
+            if let Some(row_ix) = row_ix {
+                if let Some(row) = grid.row(row_ix).cloned() {
+                    rows.push(row);
+                }
+            }
+        }
         let menu = PopupMenu::build(window, cx, |menu, _, _| {
-            let menu = menu.item(
-                soft("查看".into())
-                    .icon(Icon::default().data(EYE_ICON).text_color(icon_color))
-                    .on_click({
-                        let panel = panel.clone();
-                        move |_, window, cx| {
-                            _ = panel.update(cx, |this, cx| {
-                                this.open_row_details(row_ix, window, cx);
-                            });
-                        }
-                    }),
-            );
-            let menu = menu.item(
-                soft("复制".into())
-                    .icon(copy_icon().text_color(icon_color))
-                    .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
-                    }),
-            );
-            let menu = match row {
-                Some(row) => menu.item(
-                    soft("删除该行".into())
-                        .icon(Icon::default().data(TRASH_ICON).text_color(icon_color))
+            let menu = if let Some(row_ix) = row_ix {
+                let mut menu = menu.item(
+                    soft("查看".into())
+                        .icon(Icon::default().data(EYE_ICON).text_color(icon_color))
                         .on_click({
                             let panel = panel.clone();
-                            move |_, _, cx| {
+                            move |_, window, cx| {
                                 _ = panel.update(cx, |this, cx| {
-                                    let source =
-                                        this.result_set.as_ref().and_then(|s| s.source.clone());
-                                    let columns = this
-                                        .result_set
-                                        .as_ref()
-                                        .map(|s| s.table.read(cx).delegate().columns().to_vec())
-                                        .unwrap_or_default();
-                                    cx.emit(ResultPanelEvent::DeleteRow(EditRowRequest {
-                                        source,
-                                        columns,
-                                        row: row.clone(),
-                                    }));
+                                    this.open_row_details(row_ix, window, cx);
                                 });
                             }
                         }),
-                ),
-                None => menu,
+                );
+                if !rows.is_empty() {
+                    menu = menu.item(
+                        soft("删除".into())
+                            .icon(Icon::new(IconName::Trash).text_color(icon_color))
+                            .on_click({
+                                let panel = panel.clone();
+                                let rows = rows.clone();
+                                move |_, _, cx| {
+                                    _ = panel.update(cx, |this, cx| {
+                                        let source = this
+                                            .result_set
+                                            .as_ref()
+                                            .and_then(|s| s.source.clone());
+                                        let columns = this
+                                            .result_set
+                                            .as_ref()
+                                            .map(|s| {
+                                                s.table.read(cx).delegate().columns().to_vec()
+                                            })
+                                            .unwrap_or_default();
+                                        cx.emit(ResultPanelEvent::DeleteRow(EditRowRequest {
+                                            source,
+                                            columns,
+                                            rows: rows.clone(),
+                                        }));
+                                    });
+                                }
+                            }),
+                    );
+                }
+                menu.separator()
+            } else {
+                menu
             };
-            menu.separator().item(
-                soft("刷新表格".into())
+            menu.item(
+                soft("刷新".into())
                     .icon(Icon::default().data(RELOAD_ICON).text_color(icon_color))
                     .on_click({
                         let panel = panel.clone();
                         move |_, _, cx| {
-                            _ = panel.update(cx, |_, cx| cx.emit(ResultPanelEvent::Refresh));
+                            _ = panel.update(cx, |_, cx| cx.emit(ResultPanelEvent::Reload));
                         }
                     }),
             )
@@ -652,7 +641,7 @@ impl ResultPanel {
         cx.notify();
     }
 
-    /// Dialog: vertical field/value table for one result row, with search.
+    /// Dialog: editable field/value form for one result row, with search.
     fn open_row_details(&mut self, row_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.cell_menu = None;
         let Some(set) = &self.result_set else {
@@ -663,6 +652,12 @@ impl ResultPanel {
             return;
         };
         let columns = grid.columns().to_vec();
+        let primary_key: Vec<bool> = (0..columns.len())
+            .map(|ix| grid.is_primary_key(ix))
+            .collect();
+        let unique: Vec<bool> = (0..columns.len())
+            .map(|ix| grid.is_unique_column(ix))
+            .collect();
         let values: Vec<CellValue> = columns
             .iter()
             .enumerate()
@@ -679,43 +674,190 @@ impl ResultPanel {
                 }
             })
             .collect();
+        let original_row = values.clone();
 
-        let details = cx.new(|cx| RowDetails::new(columns, values, window, cx));
+        let details =
+            cx.new(|cx| RowDetails::new(columns, values, &primary_key, &unique, window, cx));
+        let panel = cx.entity().downgrade();
         let centering = DialogCentering::default();
         window.open_dialog(cx, move |dialog, window, cx| {
+            let details_for_save = details.clone();
+            let details_for_delete = details.clone();
+            let details_for_tag = details.clone();
+            let panel_save = panel.clone();
+            let panel_delete = panel.clone();
+            let original_for_save = original_row.clone();
+            let original_for_delete = original_row.clone();
+            let state = details.read(cx);
+            let expanded = state.feedback_expanded();
+            let feedback = state
+                .feedback()
+                .map(|f| (f.message.clone(), cx.theme().danger));
             dialog
                 .pt_0()
-                .overflow_hidden()
+                // No overflow_hidden: absolute detail hangs below the footer out of flow.
                 .title(centering.title(dialog_title("行详情", cx)))
                 .w(px(600.))
                 .margin_top(centering.margin_top(window))
+                .opacity(centering.reveal_opacity())
                 .child(details.clone())
                 .footer(
-                    h_flex()
+                    v_flex()
                         .relative()
                         .w_full()
-                        .justify_end()
                         .child(centering.footer_probe())
                         .child(
-                            Button::new("close-row-details")
-                                .outline()
-                                .label("关闭")
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        ),
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .items_center()
+                                .justify_end()
+                                .children(feedback.as_ref().map(|_| {
+                                    let tip = if expanded {
+                                        "点击收起详情"
+                                    } else {
+                                        "点击查看详情"
+                                    };
+                                    let tag_details = details_for_tag.clone();
+                                    let danger = cx.theme().danger;
+                                    div()
+                                        .id("row-details-feedback-tag")
+                                        .cursor_pointer()
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .items_center()
+                                                .child(
+                                                    Icon::new(IconName::Info)
+                                                        .xsmall()
+                                                        .text_color(danger),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .text_color(danger)
+                                                        .child("保存失败"),
+                                                ),
+                                        )
+                                        .on_click(move |_, _, cx| {
+                                            _ = tag_details.update(cx, |details, cx| {
+                                                details.toggle_feedback_expanded(cx);
+                                            });
+                                        })
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(tip).build(window, cx)
+                                        })
+                                }))
+                                .child(div().flex_1())
+                                .child(
+                                    Button::new("delete-row-details")
+                                        .danger()
+                                        .label("删除")
+                                        .on_click(move |_, window, cx| {
+                                            window.close_dialog(cx);
+                                            _ = panel_delete.update(cx, |this, cx| {
+                                                let source = this
+                                                    .result_set
+                                                    .as_ref()
+                                                    .and_then(|s| s.source.clone());
+                                                let columns =
+                                                    details_for_delete.read(cx).columns().to_vec();
+                                                cx.emit(ResultPanelEvent::DeleteRow(
+                                                    EditRowRequest {
+                                                        source,
+                                                        columns,
+                                                        rows: vec![original_for_delete.clone()],
+                                                    },
+                                                ));
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    Button::new("save-row-details")
+                                        .primary()
+                                        .label("保存")
+                                        .on_click(move |_, _, cx| {
+                                            let changes = details_for_save.read(cx).changes(cx);
+                                            if changes.is_empty() {
+                                                _ = details_for_save.update(cx, |details, cx| {
+                                                    details.set_feedback("没有修改", cx);
+                                                });
+                                                return;
+                                            }
+                                            _ = details_for_save.update(cx, |details, cx| {
+                                                details.clear_feedback(cx);
+                                            });
+                                            _ = panel_save.update(cx, |this, cx| {
+                                                let source = this
+                                                    .result_set
+                                                    .as_ref()
+                                                    .and_then(|s| s.source.clone());
+                                                let columns =
+                                                    details_for_save.read(cx).columns().to_vec();
+                                                cx.emit(ResultPanelEvent::SaveRow(SaveRowRequest {
+                                                    source,
+                                                    columns,
+                                                    row: original_for_save.clone(),
+                                                    row_ix,
+                                                    changes,
+                                                    details: details_for_save.downgrade(),
+                                                }));
+                                            });
+                                        }),
+                                ),
+                        )
+                        .when(expanded, |this| {
+                            this.children(feedback.map(|(msg, color)| {
+                                h_flex()
+                                    .id("row-details-feedback-detail")
+                                    .absolute()
+                                    .left_0()
+                                    .right_0()
+                                    .top_full()
+                                    .mt(px(17.))
+                                    .items_start()
+                                    .gap_1()
+                                    .w_full()
+                                    .min_w_0()
+                                    .pl_3()
+                                    .pr_2()
+                                    .pt_1()
+                                    .pb_2()
+                                    .bg(cx.theme().muted)
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .rounded_b(cx.theme().radius_lg)
+                                    .occlude()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .max_h(px(96.))
+                                            .overflow_hidden()
+                                            .text_xs()
+                                            .text_color(color)
+                                            .child(
+                                                selectable_text("row-details-feedback-text", &msg)
+                                                    .text_xs(),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new("copy-row-details-feedback")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(copy_icon())
+                                            .text_color(cx.theme().muted_foreground)
+                                            .on_click(move |_, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    msg.to_string(),
+                                                ))
+                                            }),
+                                    )
+                            }))
+                        }),
                 )
         });
         cx.notify();
-    }
-
-    pub fn cancel_cell_edit_at(&mut self, row_ix: usize, col_ix: usize, cx: &mut Context<Self>) {
-        let Some(set) = &mut self.result_set else {
-            return;
-        };
-        set.edit_subscriptions.remove(&(row_ix, col_ix));
-        set.table.update(cx, |table, cx| {
-            table.delegate_mut().cancel_edit_at(row_ix, col_ix);
-            cx.notify();
-        });
     }
 
     pub fn cancel_all_cell_edits(&mut self, cx: &mut Context<Self>) {
@@ -727,87 +869,6 @@ impl ResultPanel {
             table.delegate_mut().cancel_edit();
             cx.notify();
         });
-    }
-
-    /// Puts an input in the cell after the caller has checked the column is editable.
-    pub fn begin_cell_edit(
-        &mut self,
-        row_ix: usize,
-        col_ix: usize,
-        on_commit: impl Fn(String, &mut Window, &mut App) + 'static,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(set) = &mut self.result_set else {
-            return;
-        };
-        let table = set.table.clone();
-        // Already editing this cell: just focus the existing input.
-        if let Some(existing) = table
-            .read(cx)
-            .delegate()
-            .edit_at(row_ix, col_ix)
-            .map(|e| e.input.clone())
-        {
-            existing.update(cx, |input, cx| input.focus(window, cx));
-            return;
-        }
-        let value = table
-            .read(cx)
-            .delegate()
-            .row(row_ix)
-            .and_then(|row| row.get(col_ix).cloned());
-        let Some(value) = value else {
-            return;
-        };
-        let text = crate::ui::row_editor::original_text(&value).unwrap_or_default();
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(text));
-        let panel = cx.entity().downgrade();
-        let on_commit = Rc::new(on_commit);
-        let on_save: Rc<dyn Fn(String, &mut Window, &mut App)> = Rc::new({
-            let panel = panel.clone();
-            let on_commit = on_commit.clone();
-            move |text, window, cx| {
-                _ = panel.update(cx, |this, cx| this.cancel_cell_edit_at(row_ix, col_ix, cx));
-                on_commit(text, window, cx);
-            }
-        });
-        let on_cancel: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |_, cx| {
-            _ = panel.update(cx, |this, cx| this.cancel_cell_edit_at(row_ix, col_ix, cx));
-        });
-        let started = table.update(cx, |table, cx| {
-            let ok = table.delegate_mut().begin_edit(
-                row_ix,
-                col_ix,
-                input.clone(),
-                on_save.clone(),
-                on_cancel,
-            );
-            if ok {
-                cx.notify();
-            }
-            ok
-        });
-        if !started {
-            return;
-        }
-        input.update(cx, |input, cx| input.focus(window, cx));
-        set.edit_subscriptions.insert(
-            (row_ix, col_ix),
-            cx.subscribe_in(
-                &input,
-                window,
-                move |_, input, event: &InputEvent, window, cx| {
-                    if !matches!(event, InputEvent::PressEnter { .. }) {
-                        return;
-                    }
-                    let text = input.read(cx).value().to_string();
-                    let on_save = on_save.clone();
-                    // Defer: on_save drops this subscription via cancel_cell_edit_at.
-                    window.defer(cx, move |window, cx| on_save(text, window, cx));
-                },
-            ),
-        );
     }
 
     /// Updates one displayed cell after a successful single-column UPDATE.
@@ -1350,7 +1411,7 @@ impl ResultPanel {
             let table = result_set.table.clone();
             let horizontal = table.read(cx).horizontal_scroll_handle.clone();
             let filtering = table.read(cx).delegate().is_filtering();
-            let focus = table.focus_handle(cx);
+            let focus = self.result_table_focus.clone();
             return v_flex()
                 .flex_1()
                 .min_h_0()
@@ -1369,15 +1430,45 @@ impl ResultPanel {
                                 .size_full()
                                 .min_h_0()
                                 .min_w_0()
-                                // Table focus (e.g. after clicking another cell) still receives ⌘S / ⌘F.
+                                // Own focus handle: ResultTable shortcuts without DataTable focus ring.
                                 .key_context(RESULT_TABLE_CONTEXT)
                                 .track_focus(&focus)
+                                // Empty viewport below data rows has no table hit target; open refresh-only menu.
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(|this, _, window, cx| {
+                                        let Some(set) = this.result_set.as_ref() else {
+                                            return;
+                                        };
+                                        let table = set.table.clone();
+                                        let targeted = {
+                                            let state = table.read(cx);
+                                            state.right_clicked_row().is_some()
+                                                || state.right_clicked_cell().is_some()
+                                        };
+                                        if targeted {
+                                            return;
+                                        }
+                                        TextSelection::clear(window, cx);
+                                        this.open_table_menu(None, &table, window, cx);
+                                    }),
+                                )
                                 .on_action(cx.listener(|this, _: &SaveCellEdit, window, cx| {
                                     let Some(set) = &this.result_set else {
                                         return;
                                     };
                                     set.table.update(cx, |table, cx| {
                                         table.delegate().defer_save_all(window, cx);
+                                    });
+                                }))
+                                .on_action(cx.listener(|this, _: &SelectAllRows, _, cx| {
+                                    let Some(set) = &this.result_set else {
+                                        return;
+                                    };
+                                    set.table.update(cx, |table, cx| {
+                                        if table.delegate_mut().select_all_rows() {
+                                            cx.notify();
+                                        }
                                     });
                                 }))
                                 // Filter inputs are not searchable; Input propagates Search (⌘F).
@@ -1415,7 +1506,8 @@ impl ResultPanel {
                                 })
                                 .child(
                                     DataTable::new(&table)
-                                        .stripe(true)
+                                        // stripe(true) also paints empty filler rows to fill the viewport.
+                                        .stripe(false)
                                         .bordered(false)
                                         .scrollbar_visible(true, false)
                                         .when(filtering, |table| {
@@ -1553,9 +1645,11 @@ impl Render for ResultPanel {
 
         // TabBar suffix buttons sit outside the table pane; keep ResultTable context on the card
         // so ⌘I / ⌘F / Shift+Esc still work after clicking those controls (e.g. after fullscreen).
+        let result_focus = self.result_table_focus.clone();
         card(cx)
             .when(showing_table, |this| {
                 this.key_context(RESULT_TABLE_CONTEXT)
+                    .track_focus(&result_focus)
                     .on_action(cx.listener(|this, _: &OpenResultFilters, window, cx| {
                         this.open_filters(window, cx);
                     }))
@@ -1564,6 +1658,16 @@ impl Render for ResultPanel {
                     }))
                     .on_action(cx.listener(|this, _: &ToggleTableFullscreen, window, cx| {
                         this.toggle_table_fullscreen(window, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &SelectAllRows, _, cx| {
+                        let Some(set) = &this.result_set else {
+                            return;
+                        };
+                        set.table.update(cx, |table, cx| {
+                            if table.delegate_mut().select_all_rows() {
+                                cx.notify();
+                            }
+                        });
                     }))
             })
             .child(

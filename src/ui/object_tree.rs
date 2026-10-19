@@ -16,11 +16,14 @@ use std::collections::{HashMap, HashSet};
 
 use crate::db::{self, DatabaseSchema, TableColumn};
 use crate::models::{ConnectionConfig, ConnectionTarget};
-use crate::store::{self, Store};
+use crate::store::{
+    self, LAST_CONNECTION_ID_SETTING, LAST_DATABASE_SETTING, Store,
+};
 use crate::ui::connection_dialog::ConnectionForm;
 use crate::ui::table_drag::{DraggedColumns, DraggedTable};
 use crate::ui::table_list::match_ranges;
 use crate::ui::theme as ui_theme;
+use crate::ui::dialog_center::DialogCentering;
 use crate::ui::{
     brand, card, card_title, copy_icon, dialog_title, key_icon, selectable_text, unique_icon,
 };
@@ -126,6 +129,9 @@ pub struct ObjectTree {
     /// `None` when there is no usable data directory; connections then live in memory only.
     store: Option<Store>,
     _load_task: Option<Task<()>>,
+    _restore_task: Option<Task<()>>,
+    /// After connect finishes, select this database (`store_id`, name) if present.
+    pending_restore: Option<(i64, String)>,
     /// Expansion by item id, kept across rebuilds. Roots default to expanded, others collapsed.
     expanded: HashMap<SharedString, bool>,
     /// Item id of the last clicked database.
@@ -212,11 +218,13 @@ impl ObjectTree {
         let config = conn.config.clone();
         let database: SharedString = database_name.to_string().into();
         let item_id: SharedString = format!("{CONNECTION_PREFIX}{id}/{database_name}").into();
+        let store_id = conn.store_id;
         self.expanded
             .insert(format!("{CONNECTION_PREFIX}{id}").into(), true);
         self.selected_database = Some(item_id.clone());
         self.tree_selection = Some(item_id);
         self.rebuild(cx);
+        self.persist_last_selection(store_id, database_name, cx);
         cx.emit(ObjectTreeEvent::DatabaseSelected(Some(SelectedDatabase {
             database,
             config,
@@ -263,6 +271,8 @@ impl ObjectTree {
             next_id: 0,
             store: store.as_ref().ok().cloned(),
             _load_task: None,
+            _restore_task: None,
+            pending_restore: None,
             expanded: HashMap::default(),
             selected_database: None,
             tree_selection: None,
@@ -359,6 +369,121 @@ impl ObjectTree {
                 format!("本地存储已损坏，已备份为 {} 并重新创建", backup.display()).into(),
             ));
         }
+        self.schedule_restore_selection(cx);
+    }
+
+    /// Writes the last selected connection + database for the next launch.
+    fn persist_last_selection(
+        &self,
+        store_id: Option<i64>,
+        database: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let Some(store_id) = store_id else {
+            return;
+        };
+        let database = database.to_string();
+        self.persist(
+            "记住上次选择",
+            async move {
+                store
+                    .set_setting(LAST_CONNECTION_ID_SETTING, &store_id.to_string())
+                    .await?;
+                store
+                    .set_setting(LAST_DATABASE_SETTING, &database)
+                    .await?;
+                Ok(())
+            },
+            cx,
+        );
+    }
+
+    fn persist_last_selection_for_item(
+        &self,
+        item_id: &str,
+        database: &str,
+        cx: &mut Context<Self>,
+    ) {
+        // Nested ids are `connection-N/database[/…]`; only the first segment is the root id.
+        let Some(conn_id) = item_id.split('/').next().and_then(root_connection_id) else {
+            return;
+        };
+        let store_id = self
+            .connections
+            .iter()
+            .find(|c| c.id == conn_id)
+            .and_then(|c| c.store_id);
+        self.persist_last_selection(store_id, database, cx);
+    }
+
+    /// After saved connections load, reconnect the last selection if the password is stored.
+    fn schedule_restore_selection(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let load = cx.background_spawn(async move {
+            let store_id = store
+                .setting(LAST_CONNECTION_ID_SETTING)
+                .await
+                .ok()
+                .flatten()?
+                .parse::<i64>()
+                .ok()?;
+            let database = store.setting(LAST_DATABASE_SETTING).await.ok().flatten()?;
+            if database.is_empty() {
+                return None;
+            }
+            Some((store_id, database))
+        });
+        self._restore_task = Some(cx.spawn(async move |this, cx| {
+            let Some((store_id, database)) = load.await else {
+                return;
+            };
+            _ = this.update(cx, |this, cx| {
+                this.begin_restore_selection(store_id, database, cx);
+            });
+        }));
+    }
+
+    fn begin_restore_selection(
+        &mut self,
+        store_id: i64,
+        database: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(conn) = self
+            .connections
+            .iter()
+            .find(|c| c.store_id == Some(store_id))
+        else {
+            return;
+        };
+        if conn.needs_password {
+            return;
+        }
+        let id = conn.id;
+        let name = conn.config.name.clone();
+        let already_connected = matches!(
+            &conn.state,
+            ConnectionState::Connected(schema)
+                if schema.iter().any(|db| db.name == database)
+        );
+        self.pending_restore = Some((store_id, database.clone()));
+        self.expanded
+            .insert(format!("{CONNECTION_PREFIX}{id}").into(), true);
+        if already_connected {
+            self.pending_restore = None;
+            self.select_database(&name, &database, cx);
+            return;
+        }
+        if matches!(conn.state, ConnectionState::Connecting) {
+            self.rebuild(cx);
+            return;
+        }
+        self.connect(id, cx);
     }
 
     /// Runs a store write in the background, reporting a failure in the status bar.
@@ -399,6 +524,7 @@ impl ObjectTree {
             && let Some(config) = self.config_of(&item.id)
         {
             self.selected_database = Some(item.id.clone());
+            self.persist_last_selection_for_item(&item.id, item.label.as_ref(), cx);
             cx.emit(ObjectTreeEvent::DatabaseSelected(Some(SelectedDatabase {
                 database: item.label.clone(),
                 config,
@@ -847,9 +973,11 @@ impl ObjectTree {
             self.tree_selection = Some(id.clone());
             if expanded && is_database_item_id(&id) {
                 if let Some(config) = self.config_of(&id) {
-                    let label = id.rsplit_once('/').map(|(_, n)| n.to_string().into());
+                    let label: Option<SharedString> =
+                        id.rsplit_once('/').map(|(_, n)| n.to_string().into());
                     if let Some(database) = label {
                         self.selected_database = Some(id.clone());
+                        self.persist_last_selection_for_item(&id, database.as_ref(), cx);
                         cx.emit(ObjectTreeEvent::DatabaseSelected(Some(SelectedDatabase {
                             database,
                             config,
@@ -1132,8 +1260,9 @@ impl ObjectTree {
         };
         let connection_name = conn.config.name.clone();
         conn.task = None;
-        let store_id = conn.store_id.filter(|_| result.is_ok());
-        let mut connected_databases = None;
+        let conn_store_id = conn.store_id;
+        let store_id = conn_store_id.filter(|_| result.is_ok());
+        let mut connected_databases: Option<Vec<String>> = None;
         let status = match result {
             Ok(schema) => {
                 let status = format!("已连接「{}」 · {} 个数据库", conn.config.name, schema.len());
@@ -1152,6 +1281,17 @@ impl ObjectTree {
                 status
             }
         };
+        let restore_database = connected_databases.as_ref().and_then(|databases| {
+            let (pending_store_id, database) = self.pending_restore.clone()?;
+            if Some(pending_store_id) != conn_store_id {
+                return None;
+            }
+            self.pending_restore = None;
+            databases
+                .iter()
+                .any(|name| name == &database)
+                .then_some(database)
+        });
         self.clear_columns_for_connection(id);
         if let (Some(store), Some(store_id)) = (self.store.clone(), store_id) {
             self.persist(
@@ -1166,6 +1306,9 @@ impl ObjectTree {
             name: connection_name.clone().into(),
             databases: connected_databases.clone().unwrap_or_default(),
         });
+        if let Some(database) = restore_database {
+            self.select_database(&connection_name, &database, cx);
+        }
         if let Some(databases) = connected_databases {
             cx.emit(ObjectTreeEvent::ConnectionReady {
                 name: connection_name.into(),
@@ -1334,19 +1477,24 @@ impl ObjectTree {
         );
         let this = cx.entity().downgrade();
 
-        window.open_dialog(cx, move |dialog, _, cx| {
+        let centering = DialogCentering::default();
+        window.open_dialog(cx, move |dialog, window, cx| {
             let this = this.clone();
             dialog
                 .pt_0()
                 .overflow_hidden()
-                .title(dialog_title("删除连接", cx))
+                .title(centering.title(dialog_title("删除连接", cx)))
                 .w(px(420.))
+                .margin_top(centering.margin_top(window))
+                .opacity(centering.reveal_opacity())
                 .child(selectable_text("remove-connection-message", &message).text_sm())
                 .footer(
                     h_flex()
+                        .relative()
                         .w_full()
                         .justify_end()
                         .gap_2()
+                        .child(centering.footer_probe())
                         .child(
                             Button::new("cancel")
                                 .outline()

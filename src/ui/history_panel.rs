@@ -264,6 +264,7 @@ impl HistoryPanel {
                 .title(centering.title(dialog_title("编辑备注", cx)))
                 .w(px(480.))
                 .margin_top(centering.margin_top(window))
+                .opacity(centering.reveal_opacity())
                 .child(
                     v_flex()
                         .gap_3()

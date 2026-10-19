@@ -132,6 +132,7 @@ impl SavedSqlPanel {
                 .title(centering.title(dialog_title("保存 SQL", cx)))
                 .w(px(480.))
                 .margin_top(centering.margin_top(window))
+                .opacity(centering.reveal_opacity())
                 .child(
                     v_flex()
                         .gap_3()

@@ -8,6 +8,7 @@ use gpui_kit::component::{
     input::{Input, InputEvent, InputState},
     combobox::{Combobox, ComboboxState},
     searchable_list::SearchableVec,
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -38,6 +39,8 @@ pub struct ConnectionForm {
     databases: Entity<ComboboxState<SearchableVec<SharedString>>>,
     path: Entity<InputState>,
     feedback: Option<Feedback>,
+    /// When true, show the full success/error message under the status tag.
+    feedback_expanded: bool,
     test_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -116,9 +119,16 @@ impl ConnectionForm {
             databases,
             path,
             feedback: None,
+            feedback_expanded: false,
             test_task: None,
             _subscriptions: select_on_focus.into(),
         }
+    }
+
+    fn set_feedback(&mut self, feedback: Feedback, expand: bool, cx: &mut Context<Self>) {
+        self.feedback = Some(feedback);
+        self.feedback_expanded = expand;
+        cx.notify();
     }
 
     /// Opens an empty form in a dialog; `on_save` receives the validated config.
@@ -145,12 +155,13 @@ impl ConnectionForm {
         let form = cx.new(|cx| Self::new(config.kind, Some(config), window, cx));
         form.update(cx, |form, cx| {
             if test_now {
-                form.test_connection(window, cx);
+                // Show Info label but keep the detail row collapsed.
+                form.test_connection(false, window, cx);
             } else {
                 form.password.update(cx, |s, cx| s.focus(window, cx));
             }
         });
-        Self::show(form, "编辑连接", "保存并连接", window, cx, on_save);
+        Self::show(form, "编辑连接", "确认", window, cx, on_save);
     }
 
     fn show(
@@ -165,46 +176,159 @@ impl ConnectionForm {
         let centering = DialogCentering::default();
         window.open_dialog(cx, move |dialog, window, cx| {
             let (form, on_save) = (form.clone(), on_save.clone());
-            let testing = form.read(cx).test_task.is_some();
+            let form_state = form.read(cx);
+            let testing = form_state.test_task.is_some();
+            let expanded = form_state.feedback_expanded;
+            let feedback = form_state.feedback.as_ref().map(|feedback| match feedback {
+                Feedback::Error(msg) => (msg.clone(), cx.theme().danger, false),
+                Feedback::Success(msg) => (msg.clone(), cx.theme().success, true),
+            });
             let test_form = form.clone();
+            let tag_form = form.clone();
+            let save_form = form.clone();
             dialog
                 .pt_0()
-                .overflow_hidden()
+                // No overflow_hidden: absolute detail hangs below the footer out of flow.
                 .title(centering.title(dialog_title(title, cx)))
                 .w(px(480.))
                 .margin_top(centering.margin_top(window))
+                .opacity(centering.reveal_opacity())
                 .child(form.clone())
                 .footer(
-                    h_flex()
+                    v_flex()
                         .relative()
                         .w_full()
-                        .gap_2()
                         .child(centering.footer_probe())
                         .child(
-                            Button::new("test-connection")
-                                .outline()
-                                .label(if testing { "测试中…" } else { "测试连接" })
-                                .loading(testing)
-                                .on_click(move |_, window, cx| {
-                                    test_form
-                                        .update(cx, |form, cx| form.test_connection(window, cx));
-                                }),
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .items_center()
+                                .children(feedback.as_ref().map(|(_, _, ok)| {
+                                    let label = if *ok { "连接成功" } else { "连接失败" };
+                                    let color = if *ok {
+                                        cx.theme().success
+                                    } else {
+                                        cx.theme().danger
+                                    };
+                                    let tip = if expanded {
+                                        "点击收起详情"
+                                    } else {
+                                        "点击查看详情"
+                                    };
+                                    let tag_form = tag_form.clone();
+                                    div()
+                                        .id("connection-feedback-tag")
+                                        .cursor_pointer()
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .items_center()
+                                                .child(
+                                                    Icon::new(IconName::Info)
+                                                        .xsmall()
+                                                        .text_color(color),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .text_color(color)
+                                                        .child(label),
+                                                ),
+                                        )
+                                        .on_click(move |_, _, cx| {
+                                            tag_form.update(cx, |form, cx| {
+                                                form.feedback_expanded = !form.feedback_expanded;
+                                                cx.notify();
+                                            });
+                                        })
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(tip).build(window, cx)
+                                        })
+                                }))
+                                .child(div().flex_1())
+                                .child(
+                                    Button::new("cancel")
+                                        .outline()
+                                        .label("取消")
+                                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                                )
+                                .child(
+                                    Button::new("test-connection")
+                                        .outline()
+                                        .label(if testing { "测试中…" } else { "测试连接" })
+                                        .loading(testing)
+                                        .on_click(move |_, window, cx| {
+                                            test_form.update(cx, |form, cx| {
+                                                form.test_connection(true, window, cx)
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    Button::new("save").primary().label(save_label).on_click(
+                                        move |_, window, cx| {
+                                            if let Some(config) =
+                                                save_form.update(cx, |form, cx| form.submit(cx))
+                                            {
+                                                window.close_dialog(cx);
+                                                on_save(config, window, cx);
+                                            }
+                                        },
+                                    ),
+                                ),
                         )
-                        .child(div().flex_1())
-                        .child(
-                            Button::new("cancel")
-                                .outline()
-                                .label("取消")
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(Button::new("save").primary().label(save_label).on_click(
-                            move |_, window, cx| {
-                                if let Some(config) = form.update(cx, |form, cx| form.submit(cx)) {
-                                    window.close_dialog(cx);
-                                    on_save(config, window, cx);
-                                }
-                            },
-                        )),
+                        .when(expanded, |this| {
+                            // Out of flow so expand/collapse does not change Positioner size.
+                            this.children(feedback.map(|(msg, color, _)| {
+                                h_flex()
+                                    .id("connection-feedback-detail")
+                                    .absolute()
+                                    .left_0()
+                                    .right_0()
+                                    .top_full()
+                                    // Clear dialog pb(16) + 1px border so detail sits below the white surface.
+                                    .mt(px(17.))
+                                    .items_start()
+                                    .gap_1()
+                                    .w_full()
+                                    .min_w_0()
+                                    .pl_3()
+                                    .pr_2()
+                                    .pt_1()
+                                    .pb_2()
+                                    .bg(cx.theme().muted)
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .rounded_b(cx.theme().radius_lg)
+                                    // Outside layout bounds; without this, presses hit the backdrop and dismiss.
+                                    .occlude()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .max_h(px(96.))
+                                            .overflow_hidden()
+                                            .text_xs()
+                                            .text_color(color)
+                                            .child(
+                                                selectable_text("connection-feedback-text", &msg)
+                                                    .text_xs(),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new("copy-feedback")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(copy_icon())
+                                            .text_color(cx.theme().muted_foreground)
+                                            .on_click(move |_, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    msg.to_string(),
+                                                ))
+                                            }),
+                                    )
+                            }))
+                        }),
                 )
         });
     }
@@ -221,6 +345,7 @@ impl ConnectionForm {
         });
         self.kind = kind;
         self.feedback = None;
+        self.feedback_expanded = false;
         self.test_task = None;
         self.set_databases(Vec::new(), window, cx);
         cx.notify();
@@ -250,54 +375,64 @@ impl ConnectionForm {
         match self.build(true, cx) {
             Ok(config) => Some(config),
             Err(error) => {
-                self.feedback = Some(Feedback::Error(error.into()));
-                cx.notify();
+                self.set_feedback(Feedback::Error(error.into()), true, cx);
                 None
             }
         }
     }
 
-    fn test_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// When `expand` is false (opening edit), show the Info label but leave
+    /// the detail tip row collapsed for both success and failure.
+    fn test_connection(
+        &mut self,
+        expand: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.test_task.is_some() {
             return;
         }
         let config = match self.build(false, cx) {
             Ok(config) => config,
             Err(error) => {
-                self.feedback = Some(Feedback::Error(error.into()));
-                cx.notify();
+                self.set_feedback(Feedback::Error(error.into()), true, cx);
                 return;
             }
         };
 
-        self.feedback = None;
+        // Keep prior feedback until the result arrives so the reserved strip doesn't blink empty.
         let probe = cx.background_spawn(db::test_connection(config));
         self.test_task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = probe.await;
             _ = this.update_in(cx, |this, window, cx| {
-                this.feedback = Some(match result {
+                this.test_task = None;
+                match result {
                     Ok(info) => {
                         let count = info.databases.len();
+                        this.set_databases(info.databases, window, cx);
                         let message = if this.kind == Dialect::Sqlite {
                             format!(
-                                "连接成功 · {} · 耗时 {} ms",
+                                "{} · 耗时 {} ms",
                                 info.server_version,
                                 info.elapsed.as_millis()
                             )
                         } else {
                             format!(
-                                "连接成功 · {} · 耗时 {} ms · 可访问 {count} 个数据库",
+                                "{} · 耗时 {} ms · 可访问 {count} 个数据库",
                                 info.server_version,
                                 info.elapsed.as_millis()
                             )
                         };
-                        this.set_databases(info.databases, window, cx);
-                        Feedback::Success(message.into())
+                        this.set_feedback(Feedback::Success(message.into()), expand, cx);
                     }
-                    Err(error) => Feedback::Error(format!("连接失败：{error}").into()),
-                });
-                this.test_task = None;
-                cx.notify();
+                    Err(error) => {
+                        this.set_feedback(
+                            Feedback::Error(format!("{error}").into()),
+                            expand,
+                            cx,
+                        );
+                    }
+                }
             });
         }));
         cx.notify();
@@ -399,127 +534,89 @@ impl ConnectionForm {
 impl Render for ConnectionForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_file = self.kind == Dialect::Sqlite;
-        let feedback = self.feedback.as_ref().map(|feedback| match feedback {
-            Feedback::Error(msg) => (msg.clone(), cx.theme().danger),
-            Feedback::Success(msg) => (msg.clone(), cx.theme().success),
-        });
 
-        v_flex()
-            .gap_3()
+        v_form()
+            .child(field().label("类型").child(self.render_kind_selector(cx)))
+            .child(field().label("名称").required(true).child(Input::new(&self.name)))
             .child(
-                v_form()
-                    .child(field().label("类型").child(self.render_kind_selector(cx)))
-                    .child(field().label("名称").required(true).child(Input::new(&self.name)))
+                field()
+                    .label("文件路径")
+                    .required(true)
+                    .visible(is_file)
                     .child(
-                        field()
-                            .label("文件路径")
-                            .required(true)
-                            .visible(is_file)
-                            .child(
-                                Input::new(&self.path).suffix(
-                                    Button::new("browse-sqlite-file")
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(Icon::new(IconName::FolderOpen))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.browse_file(window, cx)
-                                        })),
-                                ),
-                            ),
-                    )
-                    .child(
-                        field()
-                            .label("主机")
-                            .required(true)
-                            .visible(!is_file)
-                            .child(Input::new(&self.host)),
-                    )
-                    .child(
-                        field()
-                            .label("端口")
-                            .required(true)
-                            .visible(!is_file)
-                            .child(Input::new(&self.port)),
-                    )
-                    .child(
-                        field()
-                            .label("用户名")
-                            .required(true)
-                            .visible(!is_file)
-                            .child(Input::new(&self.user)),
-                    )
-                    .child(
-                        field()
-                            .label("密码")
-                            .visible(!is_file)
-                            .child(Input::new(&self.password).mask_toggle()),
-                    )
-                    .child(
-                        field().visible(!is_file).child(
-                            Checkbox::new("save-password")
-                                .label("保存密码")
-                                .checked(self.save_password)
-                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                    this.save_password = *checked;
-                                    cx.notify();
-                                })),
-                        ),
-                    )
-                    .child(
-                        field()
-                            .label("数据库")
-                            .visible(!is_file)
-                            .child(
-                                Combobox::new(&self.databases)
-                                    .placeholder("可选，测试连接后可多选；不选则显示全部")
-                                    .search_placeholder("搜索数据库")
-                                    .cleanable(true)
-                                    .menu_max_h(px(240.))
-                                    .empty(|_, cx| {
-                                        div()
-                                            .p_2()
-                                            .text_sm()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(
-                                                selectable_text(
-                                                    "databases-empty",
-                                                    "请先点击「测试连接」加载数据库列表",
-                                                )
-                                                .text_sm(),
-                                            )
-                                    }),
-                            ),
-                    ),
-            )
-            .when_some(feedback, |this, (msg, color)| {
-                this.child(
-                    h_flex()
-                        .items_start()
-                        .gap_1()
-                        .child(
-                            div()
-                                .id("connection-feedback")
-                                .flex_1()
-                                .min_w_0()
-                                .max_h(px(96.))
-                                .overflow_y_scroll()
-                                .text_sm()
-                                .text_color(color)
-                                .child(
-                                    selectable_text("connection-feedback-text", &msg).text_sm(),
-                                ),
-                        )
-                        .child(
-                            Button::new("copy-feedback")
+                        Input::new(&self.path).suffix(
+                            Button::new("browse-sqlite-file")
                                 .ghost()
                                 .xsmall()
-                                .icon(copy_icon())
-                                .text_color(cx.theme().muted_foreground)
-                                .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(msg.to_string()))
-                                }),
+                                .icon(Icon::new(IconName::FolderOpen))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.browse_file(window, cx)
+                                })),
                         ),
-                )
-            })
+                    ),
+            )
+            .child(
+                field()
+                    .label("主机")
+                    .required(true)
+                    .visible(!is_file)
+                    .child(Input::new(&self.host)),
+            )
+            .child(
+                field()
+                    .label("端口")
+                    .required(true)
+                    .visible(!is_file)
+                    .child(Input::new(&self.port)),
+            )
+            .child(
+                field()
+                    .label("用户名")
+                    .required(true)
+                    .visible(!is_file)
+                    .child(Input::new(&self.user)),
+            )
+            .child(
+                field()
+                    .label("密码")
+                    .visible(!is_file)
+                    .child(Input::new(&self.password).mask_toggle()),
+            )
+            .child(
+                field().visible(!is_file).child(
+                    Checkbox::new("save-password")
+                        .label("保存密码")
+                        .checked(self.save_password)
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            this.save_password = *checked;
+                            cx.notify();
+                        })),
+                ),
+            )
+            .child(
+                field()
+                    .label("数据库")
+                    .visible(!is_file)
+                    .child(
+                        Combobox::new(&self.databases)
+                            .placeholder("可选，测试连接后可多选；不选则显示全部")
+                            .search_placeholder("搜索数据库")
+                            .cleanable(true)
+                            .menu_max_h(px(240.))
+                            .empty(|_, cx| {
+                                div()
+                                    .p_2()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(
+                                        selectable_text(
+                                            "databases-empty",
+                                            "请先点击「测试连接」加载数据库列表",
+                                        )
+                                        .text_sm(),
+                                    )
+                            }),
+                    ),
+            )
     }
 }

@@ -21,13 +21,15 @@ use crate::ui::ddl_panel::{DdlPanel, DdlPanelEvent};
 use crate::ui::history_panel::{HistoryEvent, HistoryPanel};
 use crate::ui::object_tree::{ObjectTree, ObjectTreeEvent, SelectedDatabase};
 use crate::ui::result_panel::{
-    EditCellRequest, EditRowRequest, ResultPanel, ResultPanelEvent, ResultSource, ResultTab,
+    EditRowRequest, ResultPanel, ResultPanelEvent, ResultSource, ResultTab, SaveRowRequest,
 };
+use crate::ui::row_details::RowDetails;
 use crate::ui::row_editor::{edited_cell, original_text};
 use crate::ui::saved_sql_panel::{SavedSqlEvent, SavedSqlPanel};
 use crate::ui::sql_editor::{RunScope, SqlEditor, SqlEditorEvent};
 use crate::ui::table_list::{TableList, TableListEvent};
 use crate::ui::terminal_panel::{TerminalPanel, TerminalPanelEvent};
+use crate::ui::dialog_center::DialogCentering;
 use crate::ui::{card, copy_icon, dialog_title, resize_grip, selectable_text};
 
 actions!(
@@ -99,7 +101,7 @@ impl Workspace {
         let history = cx.new(HistoryPanel::new);
         let editor = cx.new(|cx| SqlEditor::new(dialect, window, cx));
         let saved = cx.new(SavedSqlPanel::new);
-        let results = cx.new(|_| ResultPanel::new(history.clone(), saved.clone()));
+        let results = cx.new(|cx| ResultPanel::new(history.clone(), saved.clone(), cx));
         let ddl = cx.new(|cx| DdlPanel::new(window, cx));
         let terminal = cx.new(|cx| TerminalPanel::new(window, cx));
         let connection_picker = cx.new(|cx| {
@@ -210,25 +212,25 @@ impl Workspace {
                 &results,
                 window,
                 |this, _, event: &ResultPanelEvent, window, cx| match event {
-                    ResultPanelEvent::EditCell(request) => {
-                        let request = EditCellRequest {
-                            source: request.source.clone(),
-                            columns: request.columns.clone(),
-                            row: request.row.clone(),
-                            row_ix: request.row_ix,
-                            col_ix: request.col_ix,
-                        };
-                        this.edit_cell(request, window, cx);
-                    }
                     ResultPanelEvent::DeleteRow(request) => {
                         let request = EditRowRequest {
                             source: request.source.clone(),
                             columns: request.columns.clone(),
-                            row: request.row.clone(),
+                            rows: request.rows.clone(),
                         };
                         this.delete_row(request, window, cx);
                     }
-                    ResultPanelEvent::Refresh => this.refresh_result(window, cx),
+                    ResultPanelEvent::SaveRow(request) => {
+                        let request = SaveRowRequest {
+                            source: request.source.clone(),
+                            columns: request.columns.clone(),
+                            row: request.row.clone(),
+                            row_ix: request.row_ix,
+                            changes: request.changes.clone(),
+                            details: request.details.clone(),
+                        };
+                        this.save_row(request, window, cx);
+                    }
                     ResultPanelEvent::Reload => this.reload_result(window, cx),
                     ResultPanelEvent::ToggleFullscreen => {
                         if this.results.read(cx).is_table_fullscreen() {
@@ -295,17 +297,25 @@ impl Workspace {
                         this.select_database(selected.clone(), window, cx)
                     }
                     ObjectTreeEvent::ConnectionReady { name, databases } => {
-                        if this.active_connection.as_deref() == Some(name.as_ref())
-                            && let Some(database) = databases.first()
-                        {
-                            this.update_database_picker(
-                                databases.clone(),
-                                Some(database.clone()),
-                                window,
-                                cx,
-                            );
-                            this.object_tree
-                                .update(cx, |tree, cx| tree.select_database(name, database, cx));
+                        if this.active_connection.as_deref() == Some(name.as_ref()) {
+                            let preferred = this
+                                .selected_database
+                                .as_ref()
+                                .filter(|selected| selected.config.name == name.as_ref())
+                                .map(|selected| selected.database.to_string())
+                                .filter(|database| databases.iter().any(|name| name == database))
+                                .or_else(|| databases.first().cloned());
+                            if let Some(database) = preferred {
+                                this.update_database_picker(
+                                    databases.clone(),
+                                    Some(database.clone()),
+                                    window,
+                                    cx,
+                                );
+                                this.object_tree.update(cx, |tree, cx| {
+                                    tree.select_database(name, &database, cx)
+                                });
+                            }
                         }
                     }
                     ObjectTreeEvent::ConnectionsChanged(names) => {
@@ -785,21 +795,7 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Re-runs the current result set's query without adding a history entry.
-    fn refresh_result(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((sql, config, database)) = self.results.read(cx).refresh_target() else {
-            return;
-        };
-        let statements = executable_statements(&sql);
-        if statements.is_empty() {
-            self.set_status("没有可重新执行的 SQL", cx);
-            return;
-        }
-        self.set_dialect(config.kind, cx);
-        self.execute(sql, statements, config, database, false, window, cx);
-    }
-
-    /// Toolbar reload: re-run the query and update the existing table in place.
+    /// Re-run the query and update the existing table in place (keeps fullscreen).
     fn reload_result(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((sql, config, database)) = self.results.read(cx).refresh_target() else {
             return;
@@ -850,8 +846,9 @@ impl Workspace {
                 } else {
                     let rows = run.result.rows.len();
                     if self.results.read(cx).has_result_set() {
-                        self.results
-                            .update(cx, |r, cx| r.apply_reloaded_result(sql, run.result, cx));
+                        self.results.update(cx, |r, cx| {
+                            r.apply_reloaded_result(sql, run.result, window, cx)
+                        });
                     } else {
                         let source = result_source(&config, &database, sql);
                         self.results.update(cx, |r, cx| {
@@ -1106,10 +1103,12 @@ impl Workspace {
     /// Opens the row editor once the table's primary key is known.
     /// Reads the primary key of the request's table and checks the row carries it, then
     /// calls `then`; otherwise says why the row can't be located for `verb` (编辑 / 删除).
+    /// When `details` is set (row-details save), failures are also shown in that dialog.
     fn locate_row(
         &mut self,
         request: EditRowRequest,
         verb: &'static str,
+        details: Option<WeakEntity<RowDetails>>,
         window: &mut Window,
         cx: &mut Context<Self>,
         then: impl FnOnce(
@@ -1122,11 +1121,10 @@ impl Workspace {
         ) + 'static,
     ) {
         let Some(source) = request.source.clone() else {
-            self.set_status(
-                format!("只能{verb}来自单张表的查询结果，例如双击表打开的数据或 SELECT … FROM 表"),
-                cx,
+            let msg = format!(
+                "只能{verb}来自单张表的查询结果，例如双击表打开的数据或 SELECT … FROM 表"
             );
-            return;
+            return self.report_row_save_error(details.as_ref(), msg, cx);
         };
         self.set_status(format!("正在读取 {} 的主键…", source.table), cx);
         let meta = cx.background_spawn(db::table_meta(
@@ -1142,12 +1140,19 @@ impl Workspace {
                 let meta = match meta {
                     Ok(meta) => meta,
                     Err(error) => {
-                        return this.set_status(format!("读取 {table} 的表结构失败：{error}"), cx);
+                        return this.report_row_save_error(
+                            details.as_ref(),
+                            format!("读取 {table} 的表结构失败：{error}"),
+                            cx,
+                        );
                     }
                 };
                 if meta.primary_key.is_empty() {
-                    return this
-                        .set_status(format!("表 {table} 没有主键，无法定位要{verb}的行"), cx);
+                    return this.report_row_save_error(
+                        details.as_ref(),
+                        format!("表 {table} 没有主键，无法定位要{verb}的行"),
+                        cx,
+                    );
                 }
                 let missing: Vec<&str> = meta
                     .primary_key
@@ -1157,188 +1162,199 @@ impl Workspace {
                     .collect();
                 if !missing.is_empty() {
                     let missing = missing.join("、");
-                    return this.set_status(format!("结果中缺少主键列 {missing}，无法{verb}"), cx);
+                    return this.report_row_save_error(
+                        details.as_ref(),
+                        format!("结果中缺少主键列 {missing}，无法{verb}"),
+                        cx,
+                    );
                 }
                 then(this, source, meta, request, window, cx);
             });
         }));
     }
 
-    /// Starts in-cell edit after the row can be located by primary key.
-    fn edit_cell(&mut self, request: EditCellRequest, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(column) = request.columns.get(request.col_ix).cloned() else {
-            return;
-        };
-        let (row_ix, col_ix) = (request.row_ix, request.col_ix);
+    /// Status bar + optional row-details dialog feedback.
+    fn report_row_save_error(
+        &mut self,
+        details: Option<&WeakEntity<RowDetails>>,
+        message: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_status(message.clone(), cx);
+        if let Some(details) = details.and_then(|d| d.upgrade()) {
+            details.update(cx, |details, cx| details.set_feedback(message, cx));
+        }
+    }
+
+    /// Saves one or more column changes from the row-details dialog.
+    fn save_row(&mut self, request: SaveRowRequest, window: &mut Window, cx: &mut Context<Self>) {
+        let details = request.details.clone();
+        if request.changes.is_empty() {
+            return self.report_row_save_error(Some(&details), "没有修改".into(), cx);
+        }
         let locate = EditRowRequest {
             source: request.source.clone(),
             columns: request.columns.clone(),
-            row: request.row.clone(),
+            rows: vec![request.row.clone()],
         };
+        let row_ix = request.row_ix;
+        let changes = request.changes.clone();
+        let old_row = request.row.clone();
+        let columns = request.columns.clone();
         self.locate_row(
             locate,
             "编辑",
+            Some(details.clone()),
             window,
             cx,
-            move |this, source, meta, request, window, cx| {
-                let is_key = meta.primary_key.contains(&column);
-                let editable = !is_key && meta.columns.contains(&column);
-                if !editable {
-                    let reason = if is_key {
-                        format!("主键列 {column} 不可修改")
-                    } else {
-                        format!("{column} 不是表中的列，不可修改")
-                    };
-                    return this.set_status(reason, cx);
-                }
-                let key_null = meta.primary_key.iter().any(|pk| {
-                    request
-                        .columns
-                        .iter()
-                        .position(|c| c == pk)
-                        .and_then(|ix| original_text(&request.row[ix]))
-                        .is_none()
-                });
-                if key_null {
-                    return this.set_status("主键值为 NULL，无法定位要编辑的行", cx);
-                }
-
-                this.set_status(format!("正在编辑 {}", source.table), cx);
-                let workspace = cx.entity().downgrade();
-                let source_for_save = source.clone();
-                let columns = request.columns.clone();
-                let old_row = request.row.clone();
-                let primary_key = meta.primary_key.clone();
-                let col_name = column.clone();
-                this.results.update(cx, |results, cx| {
-                    results.begin_cell_edit(
-                        row_ix,
-                        col_ix,
-                        move |text, window, cx| {
-                            _ = workspace.update(cx, |this, cx| {
-                                this.commit_cell_edit(
-                                    source_for_save.clone(),
-                                    columns.clone(),
-                                    old_row.clone(),
-                                    row_ix,
-                                    col_ix,
-                                    col_name.clone(),
-                                    primary_key.clone(),
-                                    text,
-                                    window,
-                                    cx,
-                                );
-                            });
-                        },
-                        window,
-                        cx,
-                    );
-                });
-            },
-        );
-    }
-
-    fn commit_cell_edit(
-        &mut self,
-        source: ResultSource,
-        columns: Vec<String>,
-        old_row: Vec<CellValue>,
-        row_ix: usize,
-        col_ix: usize,
-        col_name: String,
-        primary_key: Vec<String>,
-        text: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let old_text = original_text(&old_row[col_ix]).unwrap_or_default();
-        if text == old_text {
-            self.set_status("没有修改", cx);
-            return;
-        }
-        let key: Option<Vec<(String, String)>> = primary_key
-            .iter()
-            .map(|column| {
-                let ix = columns.iter().position(|c| c == column)?;
-                Some((column.clone(), original_text(&old_row[ix])?))
-            })
-            .collect();
-        let Some(key) = key else {
-            return self.set_status("主键值为 NULL，无法定位要编辑的行", cx);
-        };
-        let changes = vec![(col_name, Some(text.clone()))];
-        let sql = update_row_sql(
-            source.config.kind,
-            &source.database,
-            &source.table,
-            &changes,
-            &key,
-        );
-        let new_value = edited_cell(&old_row[col_ix], Some(text));
-        let table = source.table.clone();
-        self.set_status(format!("正在保存 {table} 的单元格…"), cx);
-        let run = cx.background_spawn(db::run_statements(
-            source.config.clone(),
-            Some(source.database.to_string()),
-            vec![sql.clone()],
-        ));
-        self.cell_edit_tasks
-            .push(cx.spawn_in(window, async move |this, cx| {
-                let result = run.await;
-                _ = this.update(cx, |this, cx| match result {
-                    Ok(run) if run.rows_affected == 0 => this.set_status(
-                        format!("没有行被更新：{table} 中这一行可能已被修改或删除，请重新查询"),
-                        cx,
-                    ),
-                    Ok(_) => {
-                        this.results
-                            .update(cx, |r, cx| r.apply_cell(row_ix, col_ix, new_value, cx));
-                        this.history.update(cx, |h, cx| {
-                            h.push(sql, &source.config, source.database.clone(), cx)
-                        });
-                        this.set_status(format!("已更新 {table} 的 1 行"), cx);
+            move |this, source, meta, _request, window, cx| {
+                for (column, _) in &changes {
+                    let is_key = meta.primary_key.contains(column);
+                    let editable = !is_key && meta.columns.contains(column);
+                    if !editable {
+                        let reason = if is_key {
+                            format!("主键列 {column} 不可修改")
+                        } else {
+                            format!("{column} 不是表中的列，不可修改")
+                        };
+                        return this.report_row_save_error(Some(&details), reason, cx);
                     }
-                    Err(error) => this.set_status(format!("保存失败：{error}"), cx),
-                });
-            }));
-    }
-
-    /// Asks for confirmation, then deletes the row by its primary key.
-    fn delete_row(&mut self, request: EditRowRequest, window: &mut Window, cx: &mut Context<Self>) {
-        self.locate_row(
-            request,
-            "删除",
-            window,
-            cx,
-            |this, source, meta, request, window, cx| {
+                }
                 let key: Option<Vec<(String, String)>> = meta
                     .primary_key
                     .iter()
                     .map(|column| {
-                        let ix = request.columns.iter().position(|c| c == column)?;
-                        Some((column.clone(), original_text(&request.row[ix])?))
+                        let ix = columns.iter().position(|c| c == column)?;
+                        Some((column.clone(), original_text(&old_row[ix])?))
                     })
                     .collect();
                 let Some(key) = key else {
-                    return this.set_status("主键值为 NULL，无法定位要删除的行", cx);
+                    return this.report_row_save_error(
+                        Some(&details),
+                        "主键值为 NULL，无法定位要编辑的行".into(),
+                        cx,
+                    );
                 };
-                let sql = delete_row_sql(source.config.kind, &source.database, &source.table, &key);
-                this.set_status(format!("确认删除 {} 的一行", source.table), cx);
+                let sql = update_row_sql(
+                    source.config.kind,
+                    &source.database,
+                    &source.table,
+                    &changes,
+                    &key,
+                );
+                let applied: Vec<(usize, CellValue)> = changes
+                    .iter()
+                    .filter_map(|(name, value)| {
+                        let col_ix = columns.iter().position(|c| c == name)?;
+                        Some((col_ix, edited_cell(&old_row[col_ix], value.clone())))
+                    })
+                    .collect();
+                let table = source.table.clone();
+                let n = applied.len();
+                this.set_status(format!("正在保存 {table} 的 {n} 个字段…"), cx);
+                let run = cx.background_spawn(db::run_statements(
+                    source.config.clone(),
+                    Some(source.database.to_string()),
+                    vec![sql.clone()],
+                ));
+                this.cell_edit_tasks
+                    .push(cx.spawn_in(window, async move |this, cx| {
+                        let result = run.await;
+                        _ = this.update_in(cx, |this, window, cx| match result {
+                            Ok(run) if run.rows_affected == 0 => this.report_row_save_error(
+                                Some(&details),
+                                format!(
+                                    "没有行被更新：{table} 中这一行可能已被修改或删除，请重新查询"
+                                ),
+                                cx,
+                            ),
+                            Ok(_) => {
+                                for (col_ix, value) in applied {
+                                    this.results.update(cx, |r, cx| {
+                                        r.apply_cell(row_ix, col_ix, value, cx)
+                                    });
+                                }
+                                this.history.update(cx, |h, cx| {
+                                    h.push(sql, &source.config, source.database.clone(), cx)
+                                });
+                                this.set_status(format!("已更新 {table} 的 1 行"), cx);
+                                window.close_dialog(cx);
+                            }
+                            Err(error) => this.report_row_save_error(
+                                Some(&details),
+                                format!("{error}"),
+                                cx,
+                            ),
+                        });
+                    }));
+            },
+        );
+    }
+
+    /// Asks for confirmation, then deletes the selected row(s) by primary key.
+    fn delete_row(&mut self, request: EditRowRequest, window: &mut Window, cx: &mut Context<Self>) {
+        if request.rows.is_empty() {
+            return;
+        }
+        self.locate_row(
+            request,
+            "删除",
+            None,
+            window,
+            cx,
+            |this, source, meta, request, window, cx| {
+                let mut keys = Vec::with_capacity(request.rows.len());
+                for row in &request.rows {
+                    let key: Option<Vec<(String, String)>> = meta
+                        .primary_key
+                        .iter()
+                        .map(|column| {
+                            let ix = request.columns.iter().position(|c| c == column)?;
+                            Some((column.clone(), original_text(&row[ix])?))
+                        })
+                        .collect();
+                    let Some(key) = key else {
+                        return this.set_status("主键值为 NULL，无法定位要删除的行", cx);
+                    };
+                    keys.push(key);
+                }
+                let statements: Vec<String> = keys
+                    .iter()
+                    .map(|key| delete_row_sql(source.config.kind, &source.database, &source.table, key))
+                    .collect();
+                let sql = statements.join("\n");
+                let n = request.rows.len();
+                this.set_status(
+                    format!(
+                        "确认删除 {} 的 {} 行",
+                        source.table,
+                        n
+                    ),
+                    cx,
+                );
                 let workspace = cx.entity().downgrade();
-                let message = format!("确定从 {} 中删除这一行吗？此操作不可撤销。", source.table);
-                window.open_dialog(cx, move |dialog, _, cx| {
+                let message = if n == 1 {
+                    format!("确定从 {} 中删除这一行吗？此操作不可撤销。", source.table)
+                } else {
+                    format!("确定从 {} 中删除 {} 行吗？此操作不可撤销。", source.table, n)
+                };
+                let centering = DialogCentering::default();
+                window.open_dialog(cx, move |dialog, window, cx| {
                     let muted = cx.theme().muted_foreground;
-                    let (workspace, source, sql, row) = (
+                    let (workspace, source, statements, sql, rows) = (
                         workspace.clone(),
                         source.clone(),
+                        statements.clone(),
                         sql.clone(),
-                        request.row.clone(),
+                        request.rows.clone(),
                     );
                     dialog
                         .pt_0()
                         .overflow_hidden()
-                        .title(dialog_title("删除行", cx))
+                        .title(centering.title(dialog_title("删除", cx)))
                         .w(px(520.))
+                        .margin_top(centering.margin_top(window))
+                        .opacity(centering.reveal_opacity())
                         .child(
                             v_flex()
                                 .gap_2()
@@ -1353,9 +1369,11 @@ impl Workspace {
                         )
                         .footer(
                             h_flex()
+                                .relative()
                                 .w_full()
                                 .justify_end()
                                 .gap_2()
+                                .child(centering.footer_probe())
                                 .child(
                                     Button::new("cancel")
                                         .outline()
@@ -1365,10 +1383,21 @@ impl Workspace {
                                 .child(Button::new("delete").danger().label("删除").on_click(
                                     move |_, window, cx| {
                                         window.close_dialog(cx);
-                                        let (source, sql, row) =
-                                            (source.clone(), sql.clone(), row.clone());
+                                        let (source, statements, sql, rows) = (
+                                            source.clone(),
+                                            statements.clone(),
+                                            sql.clone(),
+                                            rows.clone(),
+                                        );
                                         _ = workspace.update(cx, |this, cx| {
-                                            this.run_row_delete(source, sql, row, window, cx)
+                                            this.run_row_delete(
+                                                source,
+                                                statements,
+                                                sql,
+                                                rows,
+                                                window,
+                                                cx,
+                                            )
                                         });
                                     },
                                 )),
@@ -1381,17 +1410,19 @@ impl Workspace {
     fn run_row_delete(
         &mut self,
         source: ResultSource,
-        sql: String,
-        row: Vec<CellValue>,
+        statements: Vec<String>,
+        sql_history: String,
+        rows: Vec<Vec<CellValue>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let table = source.table.clone();
-        self.set_status(format!("正在删除 {table} 的一行…"), cx);
+        let n = rows.len();
+        self.set_status(format!("正在删除 {table} 的 {n} 行…"), cx);
         let run = cx.background_spawn(db::run_statements(
             source.config.clone(),
             Some(source.database.to_string()),
-            vec![sql.clone()],
+            statements,
         ));
         self.edit_task = Some(cx.spawn_in(window, async move |this, cx| {
             let result = run.await;
@@ -1399,15 +1430,20 @@ impl Workspace {
                 this.edit_task = None;
                 match result {
                     Ok(run) if run.rows_affected == 0 => this.set_status(
-                        format!("没有行被删除：{table} 中这一行可能已被修改或删除，请重新查询"),
+                        format!("没有行被删除：{table} 中这些行可能已被修改或删除，请重新查询"),
                         cx,
                     ),
-                    Ok(_) => {
-                        this.results.update(cx, |r, cx| r.remove_row(&row, cx));
-                        this.history.update(cx, |h, cx| {
-                            h.push(sql, &source.config, source.database.clone(), cx)
+                    Ok(run) => {
+                        this.results.update(cx, |r, cx| {
+                            for row in &rows {
+                                r.remove_row(row, cx);
+                            }
                         });
-                        this.set_status(format!("已删除 {table} 的 1 行"), cx);
+                        this.history.update(cx, |h, cx| {
+                            h.push(sql_history, &source.config, source.database.clone(), cx)
+                        });
+                        let affected = run.rows_affected;
+                        this.set_status(format!("已删除 {table} 的 {affected} 行"), cx);
                     }
                     Err(error) => this.set_status(format!("删除失败：{error}"), cx),
                 }

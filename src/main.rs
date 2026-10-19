@@ -28,6 +28,12 @@ fn main() {
             };
 
             gpui_kit::open_window(options, cx, |window, cx| {
+                // Close must quit via NSApp terminate (like ⌘Q). Tearing the window down
+                // while the run loop continues crashes in _NSTouchBarFinderObservation.
+                window.on_window_should_close(cx, |_, cx| {
+                    cx.quit();
+                    false
+                });
                 cx.new(|cx| Workspace::new(window, cx))
             })
             .expect("failed to open window");

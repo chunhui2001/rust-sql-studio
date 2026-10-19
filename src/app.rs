@@ -7,7 +7,7 @@ use crate::ui::object_tree::{
 };
 use crate::ui::result_grid::{CELL_EDIT_CONTEXT, SaveCellEdit};
 use crate::ui::result_panel::{
-    OpenResultFilters, RESULT_TABLE_CONTEXT, ReloadResults, ToggleTableFullscreen,
+    OpenResultFilters, RESULT_TABLE_CONTEXT, ReloadResults, SelectAllRows, ToggleTableFullscreen,
 };
 use crate::ui::sql_editor::{
     KEY_CONTEXT as SQL_EDITOR_CONTEXT, RunStatement, SaveSql, ToggleComment,
@@ -44,6 +44,10 @@ pub fn init(cx: &mut App) {
         // Underline tabs keep their own near-black tokens unless we override them.
         theme.tab_active_foreground = soft;
         theme.primary = soft;
+        // Softer charcoal for filled primary buttons (stock is near-black neutral-900).
+        theme.button_primary = hsla(0., 0., 0.22, 1.);
+        theme.button_primary_hover = hsla(0., 0., 0.28, 1.);
+        theme.button_primary_active = hsla(0., 0., 0.16, 1.);
     });
 
     cx.bind_keys([
@@ -58,6 +62,9 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("secondary-s", SaveCellEdit, Some(RESULT_TABLE_CONTEXT)),
         KeyBinding::new("secondary-f", OpenResultFilters, Some(RESULT_TABLE_CONTEXT)),
         KeyBinding::new("secondary-i", ReloadResults, Some(RESULT_TABLE_CONTEXT)),
+        KeyBinding::new("secondary-a", SelectAllRows, Some(RESULT_TABLE_CONTEXT)),
+        // Deeper than bare ResultTable; beats TextView cell SelectAll after clicking a cell.
+        KeyBinding::new("secondary-a", SelectAllRows, Some("ResultTable > TextView")),
         KeyBinding::new("shift-escape", ToggleTableFullscreen, Some(RESULT_TABLE_CONTEXT)),
         KeyBinding::new("shift-escape", ToggleTerminalFullscreen, Some(TERMINAL_CONTEXT)),
         KeyBinding::new("secondary-c", CopySelectedColumns, Some(TREE_KEY_CONTEXT)),

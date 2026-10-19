@@ -92,6 +92,18 @@ CREATE UNIQUE INDEX uk_saved_sql_name ON t_saved_sql (f_name);",
 /// Setting holding the SQL editor's text, restored on the next start.
 pub const EDITOR_SQL_SETTING: &str = "editor_sql";
 
+/// Byte offset of the SQL editor caret, restored on the next start.
+pub const EDITOR_SQL_CURSOR_SETTING: &str = "editor_sql_cursor";
+
+/// SQL editor viewport scroll offset (`x,y` pixels), restored on the next start.
+pub const EDITOR_SQL_SCROLL_SETTING: &str = "editor_sql_scroll";
+
+/// Last selected connection's `t_connection.f_id`, restored on the next start.
+pub const LAST_CONNECTION_ID_SETTING: &str = "last_connection_id";
+
+/// Last selected database name (paired with [`LAST_CONNECTION_ID_SETTING`]).
+pub const LAST_DATABASE_SETTING: &str = "last_database";
+
 /// How many of the most recent history entries are loaded.
 pub const HISTORY_LIMIT: i64 = 1000;
 

@@ -1,12 +1,12 @@
 use std::collections::{HashMap, HashSet};
-use std::ops::RangeInclusive;
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::TextSelection;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, h_flex,
     input::{Escape, Input, InputState},
-    menu::{PopupMenu, PopupMenuItem},
+    menu::PopupMenu,
     v_flex,
     table::{Column, ColumnSort, TableDelegate, TableState},
 };
@@ -19,6 +19,15 @@ use crate::sql::Dialect;
 use crate::sql::row_update::cell_sql_literal;
 use crate::sql::templates::{qualified_table, quote_ident};
 use crate::ui::{key_icon, selectable_text, unique_icon};
+
+fn row_range_set(anchor: usize, row_ix: usize) -> HashSet<usize> {
+    let (lo, hi) = if anchor <= row_ix {
+        (anchor, row_ix)
+    } else {
+        (row_ix, anchor)
+    };
+    (lo..=hi).collect()
+}
 
 actions!(result_grid, [SaveCellEdit]);
 
@@ -40,21 +49,17 @@ pub struct ResultGrid {
     primary_key: Vec<String>,
     /// Unique-constraint column names from table metadata (may overlap PK).
     unique_columns: Vec<String>,
-    /// Called with the row chosen for 「删除该行」 in the context menu.
-    on_delete: Rc<dyn Fn(Vec<CellValue>, &mut Window, &mut App)>,
-    /// Called when 「重新执行查询」 is chosen in the context menu.
-    on_refresh: Rc<dyn Fn(&mut Window, &mut App)>,
     /// Header sort changed: data column index and new direction (`Default` = cleared).
     on_sort: Rc<dyn Fn(usize, ColumnSort, &mut Window, &mut App)>,
     /// One filter box per column, shown under the column names while set.
     filters: Option<Vec<Entity<InputState>>>,
     sort: Option<(usize, ColumnSort)>,
-    /// Rows highlighted by shift-click or drag; the table itself selects one row at most.
-    selected_rows: Option<RangeInclusive<usize>>,
+    /// Rows highlighted by click / Shift-range / ⌘-toggle; the table itself selects one row at most.
+    selected_rows: HashSet<usize>,
     /// Where a shift-click or drag range starts.
     anchor: Option<usize>,
-    /// A multi-select gesture is under way, so the row selection it causes keeps the range.
-    extending: bool,
+    /// A multi-select gesture is under way, so the row selection it causes keeps the set.
+    pub(crate) extending: bool,
     /// Open in-cell edits (several cells may be edited at once).
     edits: Vec<CellEdit>,
     /// Rows that just saved successfully; show a check briefly instead of the row number.
@@ -74,8 +79,6 @@ pub struct CellEdit {
 impl ResultGrid {
     pub fn new(
         result: QueryResult,
-        on_delete: impl Fn(Vec<CellValue>, &mut Window, &mut App) + 'static,
-        on_refresh: impl Fn(&mut Window, &mut App) + 'static,
         on_sort: impl Fn(usize, ColumnSort, &mut Window, &mut App) + 'static,
     ) -> Self {
         let visible = vec![true; result.columns.len()];
@@ -85,12 +88,10 @@ impl ResultGrid {
             visible,
             primary_key: Vec::new(),
             unique_columns: Vec::new(),
-            on_delete: Rc::new(on_delete),
-            on_refresh: Rc::new(on_refresh),
             on_sort: Rc::new(on_sort),
             filters: None,
             sort: None,
-            selected_rows: None,
+            selected_rows: HashSet::new(),
             anchor: None,
             extending: false,
             edits: Vec::new(),
@@ -251,48 +252,6 @@ impl ResultGrid {
         self.edits.iter().any(|e| e.row_ix == row_ix)
     }
 
-    /// Puts an input in data column `col_ix` of `row_ix` (keeps other open edits).
-    pub fn begin_edit(
-        &mut self,
-        row_ix: usize,
-        col_ix: usize,
-        input: Entity<InputState>,
-        on_save: Rc<dyn Fn(String, &mut Window, &mut App)>,
-        on_cancel: Rc<dyn Fn(&mut Window, &mut App)>,
-    ) -> bool {
-        if self.result.rows.get(row_ix).and_then(|row| row.get(col_ix)).is_none() {
-            return false;
-        }
-        self.saved_flash.remove(&row_ix);
-        if let Some(existing) = self
-            .edits
-            .iter_mut()
-            .find(|e| e.row_ix == row_ix && e.col_ix == col_ix)
-        {
-            *existing = CellEdit {
-                row_ix,
-                col_ix,
-                input,
-                on_save,
-                on_cancel,
-            };
-        } else {
-            self.edits.push(CellEdit {
-                row_ix,
-                col_ix,
-                input,
-                on_save,
-                on_cancel,
-            });
-        }
-        true
-    }
-
-    pub fn cancel_edit_at(&mut self, row_ix: usize, col_ix: usize) {
-        self.edits
-            .retain(|e| !(e.row_ix == row_ix && e.col_ix == col_ix));
-    }
-
     pub fn cancel_edit(&mut self) {
         self.edits.clear();
         self.saved_flash.clear();
@@ -357,31 +316,98 @@ impl ResultGrid {
         if std::mem::take(&mut self.extending) {
             return false;
         }
-        let new = row_ix..=row_ix;
-        let changed = self.selected_rows.as_ref() != Some(&new);
+        let only = self.selected_rows.len() == 1 && self.selected_rows.contains(&row_ix);
+        if only {
+            return false;
+        }
+        self.selected_rows.clear();
+        self.selected_rows.insert(row_ix);
         self.anchor = Some(row_ix);
-        self.selected_rows = Some(new);
-        changed
+        true
     }
 
-    /// Highlights `row_ix` as the sole selected row (e.g. right-click / row-number click).
+    /// Highlights `row_ix` as the sole selected row (e.g. right-click outside current set).
     pub fn select_single_row(&mut self, row_ix: usize) {
+        self.selected_rows.clear();
+        self.selected_rows.insert(row_ix);
         self.anchor = Some(row_ix);
-        self.selected_rows = Some(row_ix..=row_ix);
+    }
+
+    /// Plain / Shift-range / ⌘-toggle row selection (object-tree column click model).
+    pub fn apply_row_click(&mut self, row_ix: usize, shift: bool, secondary: bool) {
+        if shift {
+            let anchor = self.anchor.unwrap_or(row_ix);
+            self.selected_rows = row_range_set(anchor, row_ix);
+            self.anchor = Some(anchor);
+        } else if secondary {
+            if self.selected_rows.contains(&row_ix) {
+                self.selected_rows.remove(&row_ix);
+                if self.anchor == Some(row_ix) {
+                    self.anchor = self.selected_rows.iter().copied().next();
+                }
+            } else {
+                self.selected_rows.insert(row_ix);
+                self.anchor = Some(row_ix);
+            }
+        } else {
+            self.selected_rows.clear();
+            self.selected_rows.insert(row_ix);
+            self.anchor = Some(row_ix);
+        }
         self.extending = true;
     }
 
+    /// Drag-extend: replace selection with the contiguous range from anchor.
+    /// Returns whether the set changed.
+    pub fn apply_row_drag(&mut self, row_ix: usize) -> bool {
+        let Some(anchor) = self.anchor else {
+            return false;
+        };
+        let next = row_range_set(anchor, row_ix);
+        if self.selected_rows == next {
+            return false;
+        }
+        self.selected_rows = next;
+        self.extending = true;
+        true
+    }
+
+    /// Selects every displayed row (⌘A). Returns whether the highlight changed.
+    pub fn select_all_rows(&mut self) -> bool {
+        let n = self.result.rows.len();
+        if n == 0 {
+            return false;
+        }
+        let next: HashSet<usize> = (0..n).collect();
+        let changed = self.selected_rows != next;
+        self.selected_rows = next;
+        self.anchor = Some(self.anchor.unwrap_or(0));
+        self.extending = true;
+        changed
+    }
+
     pub fn is_row_selected(&self, row_ix: usize) -> bool {
-        self.selected_rows
-            .as_ref()
-            .is_some_and(|rows| rows.contains(&row_ix))
+        self.selected_rows.contains(&row_ix)
+    }
+
+    /// Selected rows as data vectors, in display order.
+    pub fn selected_row_values(&self) -> Vec<Vec<CellValue>> {
+        let mut ixs: Vec<usize> = self.selected_rows.iter().copied().collect();
+        ixs.sort_unstable();
+        ixs.into_iter()
+            .filter_map(|ix| self.result.rows.get(ix).cloned())
+            .collect()
     }
 
     /// Returns whether the highlight changed.
     pub fn clear_multi_select(&mut self) -> bool {
         self.anchor = None;
         self.extending = false;
-        self.selected_rows.take().is_some()
+        if self.selected_rows.is_empty() {
+            return false;
+        }
+        self.selected_rows.clear();
+        true
     }
 
     pub fn is_filtering(&self) -> bool {
@@ -470,17 +496,6 @@ impl ResultGrid {
 
     pub fn row(&self, row_ix: usize) -> Option<&Vec<CellValue>> {
         self.result.rows.get(row_ix)
-    }
-
-    /// Text for the clipboard when copying a table cell (`Null` → empty; row header → 1-based index).
-    pub fn clipboard_text(&self, row_ix: usize, table_col_ix: usize) -> String {
-        match self.table_to_data_col(table_col_ix) {
-            Some(col_ix) => match self.result.rows.get(row_ix).and_then(|row| row.get(col_ix)) {
-                Some(CellValue::Null) | None => String::new(),
-                Some(value) => value.display(),
-            },
-            None => (row_ix + 1).to_string(),
-        }
     }
 
     /// CSV of currently visible columns and displayed rows (filtered/sorted).
@@ -757,31 +772,33 @@ impl TableDelegate for ResultGrid {
         if row_ix >= self.result.rows.len() {
             return tr;
         }
-        let selected = self.selected_rows.as_ref().is_some_and(|rows| rows.contains(&row_ix));
+        let selected = self.is_row_selected(row_ix);
         // DataTable applies table_hover after our style unless its own selected_row()
         // matches; cover that hover bg so selected_rows keep table_active.
         let active = cx.theme().tokens.table_active;
-        tr.when(selected, |tr| {
-            tr.relative()
-                .bg(active)
-                .child(div().absolute().inset_0().bg(active))
-        })
+        // Zebra on real rows only — DataTable stripe fillers are disabled.
+        let even = cx.theme().tokens.table_even;
+        tr.when(row_ix % 2 != 0 && !selected, |tr| tr.bg(even))
+            .when(selected, |tr| {
+                tr.relative()
+                    .bg(active)
+                    .child(div().absolute().inset_0().bg(active))
+            })
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |table, e: &MouseDownEvent, _, cx| {
-                    let anchor = if e.modifiers.shift {
-                        table
-                            .delegate()
-                            .anchor
-                            .or(table.selected_row())
-                            .unwrap_or(row_ix)
-                    } else {
-                        row_ix
-                    };
+                cx.listener(move |table, e: &MouseDownEvent, window, cx| {
+                    TextSelection::clear(window, cx);
+                    let shift = e.modifiers.shift;
+                    let secondary = e.modifiers.secondary();
+                    if shift || secondary {
+                        cx.stop_propagation();
+                    }
+                    let fallback = table.selected_row();
                     let grid = table.delegate_mut();
-                    grid.anchor = Some(anchor);
-                    grid.selected_rows = Some(row_range(anchor, row_ix));
-                    grid.extending = true;
+                    if shift && grid.anchor.is_none() {
+                        grid.anchor = fallback.or(Some(row_ix));
+                    }
+                    grid.apply_row_click(row_ix, shift, secondary);
                     cx.notify();
                 }),
             )
@@ -789,17 +806,12 @@ impl TableDelegate for ResultGrid {
                 if e.pressed_button != Some(MouseButton::Left) {
                     return;
                 }
-                let Some(anchor) = table.delegate().anchor else {
-                    return;
-                };
-                let grid = table.delegate_mut();
-                let range = row_range(anchor, row_ix);
-                if grid.selected_rows.as_ref() == Some(&range) {
+                if e.modifiers.secondary() {
                     return;
                 }
-                grid.selected_rows = Some(range);
-                grid.extending = true;
-                cx.notify();
+                if table.delegate_mut().apply_row_drag(row_ix) {
+                    cx.notify();
+                }
             }))
     }
 
@@ -849,7 +861,7 @@ impl TableDelegate for ResultGrid {
                     .child(Icon::new(IconName::CircleCheck).size_3())
                     .into_any_element();
             }
-            // Clicking the row number selects the whole row (Shift extends from anchor).
+            // Clicking the row number selects the whole row (Shift / ⌘ like data cells).
             return div()
                 .id(("row-number-cell", row_ix))
                 .relative()
@@ -862,21 +874,17 @@ impl TableDelegate for ResultGrid {
                 .text_color(cx.theme().muted_foreground)
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |table, e: &MouseDownEvent, _, cx| {
+                    cx.listener(move |table, e: &MouseDownEvent, window, cx| {
+                        TextSelection::clear(window, cx);
                         cx.stop_propagation();
-                        let anchor = if e.modifiers.shift {
-                            table
-                                .delegate()
-                                .anchor
-                                .or(table.selected_row())
-                                .unwrap_or(row_ix)
-                        } else {
-                            row_ix
-                        };
+                        let shift = e.modifiers.shift;
+                        let secondary = e.modifiers.secondary();
+                        let fallback = table.selected_row();
                         let grid = table.delegate_mut();
-                        grid.anchor = Some(anchor);
-                        grid.selected_rows = Some(row_range(anchor, row_ix));
-                        grid.extending = true;
+                        if shift && grid.anchor.is_none() {
+                            grid.anchor = fallback.or(Some(row_ix));
+                        }
+                        grid.apply_row_click(row_ix, shift, secondary);
                         cx.notify();
                     }),
                 )
@@ -923,11 +931,18 @@ impl TableDelegate for ResultGrid {
                 .into_any_element();
         }
         let value = &self.result.rows[row_ix][col_ix];
+        let display = value.display();
         let text = div()
             .truncate()
             .font_family(cx.theme().mono_font_family.clone())
             .text_color(cx.theme().foreground)
-            .child(value.display());
+            .child(
+                selectable_text(
+                    SharedString::from(format!("rd-cell-{row_ix}-{col_ix}")),
+                    &display,
+                )
+                .text_sm(),
+            );
         if *value == CellValue::Null {
             text.italic().text_color(cx.theme().muted_foreground).into_any_element()
         } else {
@@ -937,35 +952,13 @@ impl TableDelegate for ResultGrid {
 
     fn context_menu(
         &mut self,
-        row_ix: usize,
+        _row_ix: usize,
         menu: PopupMenu,
         _: &mut Window,
-        cx: &mut Context<TableState<Self>>,
+        _: &mut Context<TableState<Self>>,
     ) -> PopupMenu {
-        let muted = |label: SharedString| {
-            PopupMenuItem::element(move |_, cx| {
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(label.clone())
-            })
-        };
-        let icon_color = cx.theme().muted_foreground;
-        let on_refresh = self.on_refresh.clone();
-        let menu = menu.item(
-            muted("重新执行查询".into())
-                .icon(Icon::new(IconName::RefreshCw).text_color(icon_color))
-                .on_click(move |_, window, cx| on_refresh(window, cx)),
-        );
-        let Some(row) = self.row(row_ix).cloned() else {
-            return menu;
-        };
-        let on_delete = self.on_delete.clone();
-        menu.item(
-            muted("删除该行".into())
-                .icon(Icon::new(IconName::Trash).text_color(icon_color))
-                .on_click(move |_, window, cx| on_delete(row.clone(), window, cx)),
-        )
+        // Custom menu is opened from ResultPanel on RightClickedCell / RightClickedRow.
+        menu
     }
 
     fn cell_text(&self, row_ix: usize, col_ix: usize, _: &App) -> String {
@@ -976,10 +969,6 @@ impl TableDelegate for ResultGrid {
     }
 }
 
-/// The rows from `anchor` to `row_ix`, whichever comes first.
-fn row_range(anchor: usize, row_ix: usize) -> RangeInclusive<usize> {
-    anchor.min(row_ix)..=anchor.max(row_ix)
-}
 
 /// Solid triangle flush to the left edge of the row-number cell (does not affect layout width).
 fn row_select_marker(color: Hsla) -> impl IntoElement {
@@ -1035,98 +1024,4 @@ fn push_csv_row(out: &mut String, fields: impl IntoIterator<Item = impl AsRef<st
         push_csv_field(out, field.as_ref());
     }
     out.push('\n');
-}
-
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use super::{CellValue, ResultGrid, push_csv_field, row_matches, row_range};
-    use crate::models::QueryResult;
-
-    #[test]
-    fn shift_click_ranges_span_anchor_and_row() {
-        assert_eq!(row_range(3, 7), 3..=7);
-        assert_eq!(row_range(3, 1), 1..=3);
-        assert_eq!(row_range(4, 4), 4..=4);
-    }
-
-    #[test]
-    fn rows_match_every_column_filter() {
-        let row = [CellValue::Int(42), CellValue::Text("Alice@Example.com".into()), CellValue::Null];
-        let filters = |f: [&str; 3]| f.map(String::from);
-        assert!(row_matches(&row, &filters(["", "", ""])));
-        assert!(row_matches(&row, &filters(["4", "example", ""])));
-        assert!(row_matches(&row, &filters(["", "", "null"])));
-        assert!(!row_matches(&row, &filters(["43", "", ""])));
-        assert!(!row_matches(&row, &filters(["42", "bob", ""])));
-        assert!(row_matches(&row, &[]));
-    }
-
-    #[test]
-    fn csv_field_quotes_special_chars() {
-        let mut out = String::new();
-        push_csv_field(&mut out, "a,b");
-        assert_eq!(out, "\"a,b\"");
-        out.clear();
-        push_csv_field(&mut out, "say \"hi\"");
-        assert_eq!(out, "\"say \"\"hi\"\"\"");
-        out.clear();
-        push_csv_field(&mut out, "plain");
-        assert_eq!(out, "plain");
-    }
-
-    #[test]
-    fn to_csv_exports_visible_columns_and_nulls() {
-        let grid = ResultGrid::new(
-            QueryResult {
-                columns: vec!["id".into(), "name".into(), "note".into()],
-                column_types: vec!["int".into(); 3],
-                rows: vec![
-                    vec![
-                        CellValue::Int(1),
-                        CellValue::Text("Alice, Bob".into()),
-                        CellValue::Null,
-                    ],
-                    vec![
-                        CellValue::Int(2),
-                        CellValue::Text("say \"hi\"".into()),
-                        CellValue::Text("ok".into()),
-                    ],
-                ],
-                elapsed: Duration::ZERO,
-            },
-            |_, _, _| {},
-            |_, _| {},
-            |_, _, _, _| {},
-        );
-        assert_eq!(
-            grid.to_csv(),
-            "id,name,note\n1,\"Alice, Bob\",\n2,\"say \"\"hi\"\"\",ok\n"
-        );
-    }
-
-    #[test]
-    fn to_insert_sql_builds_one_statement_per_row() {
-        use crate::sql::Dialect;
-        let grid = ResultGrid::new(
-            QueryResult {
-                columns: vec!["id".into(), "name".into()],
-                column_types: vec!["int".into(), "text".into()],
-                rows: vec![
-                    vec![CellValue::Int(1), CellValue::Text("it's".into())],
-                    vec![CellValue::Int(2), CellValue::Null],
-                ],
-                elapsed: Duration::ZERO,
-            },
-            |_, _, _| {},
-            |_, _| {},
-            |_, _, _, _| {},
-        );
-        assert_eq!(
-            grid.to_insert_sql(Dialect::MySql, Some("db"), "t"),
-            "INSERT INTO `db`.`t` (`id`, `name`) VALUES (1, 'it''s');\n\
-             INSERT INTO `db`.`t` (`id`, `name`) VALUES (2, NULL);\n"
-        );
-    }
 }

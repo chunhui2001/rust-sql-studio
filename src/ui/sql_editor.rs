@@ -19,7 +19,9 @@ use crate::db;
 use crate::sql::templates::{Template, qualified_table, table_statement};
 use crate::sql::variables::{self, Variable};
 use crate::sql::{Dialect, executable_statements, format_sql, split_statements};
-use crate::store::{EDITOR_SQL_SETTING, Store};
+use crate::store::{
+    EDITOR_SQL_CURSOR_SETTING, EDITOR_SQL_SCROLL_SETTING, EDITOR_SQL_SETTING, Store,
+};
 use crate::ui::{maximize_icon, minimize_icon, selectable_text};
 use crate::ui::table_drag::{DraggedColumns, DraggedTable};
 use crate::ui::statement_gutter::{EDITOR_TEXT_INSET, Gutter, SqlOutline};
@@ -102,6 +104,7 @@ pub struct SqlEditor {
     /// Off until the saved text has been restored, so the sample SQL can't overwrite it.
     saving: bool,
     save_task: Option<Task<()>>,
+    scroll_save_task: Option<Task<()>>,
     _load_task: Option<Task<()>>,
     _subscription: Subscription,
     /// Keeps this view notifying when the caret moves, not only when the text changes.
@@ -143,6 +146,7 @@ impl SqlEditor {
             store: Store::default_location().ok(),
             saving: false,
             save_task: None,
+            scroll_save_task: None,
             _load_task: None,
             _subscription: subscription,
             _cursor: cursor,
@@ -161,24 +165,60 @@ impl SqlEditor {
         this
     }
 
-    /// Replaces the sample SQL with the text saved by the last run, if any.
+    /// Replaces the sample SQL with the text saved by the last run, if any,
+    /// and restores the caret and scroll offset.
     fn restore_saved_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(store) = self.store.clone() else {
             return;
         };
-        let load = cx.background_spawn(async move { store.setting(EDITOR_SQL_SETTING).await });
+        let load = cx.background_spawn(async move {
+            let text = store.setting(EDITOR_SQL_SETTING).await.ok().flatten();
+            let cursor = store
+                .setting(EDITOR_SQL_CURSOR_SETTING)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|s| s.parse::<usize>().ok());
+            let scroll = store
+                .setting(EDITOR_SQL_SCROLL_SETTING)
+                .await
+                .ok()
+                .flatten()
+                .as_deref()
+                .and_then(parse_scroll_setting);
+            (text, cursor, scroll)
+        });
         self._load_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let saved = load.await.ok().flatten();
+            let (saved, cursor, scroll) = load.await;
             _ = this.update_in(cx, |this, window, cx| {
-                this.saving = true;
                 let untouched = this.text(cx) == DEFAULT_SQL;
                 if let Some(saved) = saved.filter(|_| untouched) {
                     this.editor
                         .update(cx, |editor, cx| editor.set_value(saved, window, cx));
                     this.refresh_outline(window, cx);
                 }
+                if let Some(offset) = cursor {
+                    this.restore_cursor(offset, cx);
+                }
+                // After caret restore so scroll_to does not overwrite the saved viewport.
+                if let Some(scroll) = scroll {
+                    this.restore_scroll(scroll, cx);
+                }
+                this.saving = true;
             });
         }));
+    }
+
+    fn restore_cursor(&mut self, offset: usize, cx: &mut Context<Self>) {
+        self.editor.update(cx, |editor, cx| {
+            let offset = offset.min(editor.value().len());
+            editor.set_selected_range(offset..offset, cx);
+        });
+    }
+
+    fn restore_scroll(&mut self, offset: Point<Pixels>, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |editor, cx| editor.set_scroll_offset(offset, cx));
     }
 
     /// Saves the text once typing pauses.
@@ -195,12 +235,56 @@ impl SqlEditor {
         }));
     }
 
+    /// Persists scroll after the wheel/trackpad pauses.
+    fn schedule_scroll_save(&mut self, cx: &mut Context<Self>) {
+        if !self.saving {
+            return;
+        }
+        self.scroll_save_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_DELAY).await;
+            _ = this.update(cx, |this, cx| this.save_scroll(cx));
+        }));
+    }
+
     fn save_now(&mut self, cx: &mut Context<Self>) -> Option<Task<()>> {
         let store = self.store.clone().filter(|_| self.saving)?;
         let text = self.text(cx);
+        let cursor = self.editor.read(cx).cursor();
+        let scroll = format_scroll_setting(self.editor.read(cx).scroll_offset());
         Some(cx.background_spawn(async move {
             _ = store.set_setting(EDITOR_SQL_SETTING, &text).await;
+            _ = store
+                .set_setting(EDITOR_SQL_CURSOR_SETTING, &cursor.to_string())
+                .await;
+            _ = store.set_setting(EDITOR_SQL_SCROLL_SETTING, &scroll).await;
         }))
+    }
+
+    /// Persists the caret and scroll after a click in the editor.
+    fn save_cursor(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = self.store.clone().filter(|_| self.saving) else {
+            return;
+        };
+        let cursor = self.editor.read(cx).cursor();
+        let scroll = format_scroll_setting(self.editor.read(cx).scroll_offset());
+        cx.background_spawn(async move {
+            _ = store
+                .set_setting(EDITOR_SQL_CURSOR_SETTING, &cursor.to_string())
+                .await;
+            _ = store.set_setting(EDITOR_SQL_SCROLL_SETTING, &scroll).await;
+        })
+        .detach();
+    }
+
+    fn save_scroll(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = self.store.clone().filter(|_| self.saving) else {
+            return;
+        };
+        let scroll = format_scroll_setting(self.editor.read(cx).scroll_offset());
+        cx.background_spawn(async move {
+            _ = store.set_setting(EDITOR_SQL_SCROLL_SETTING, &scroll).await;
+        })
+        .detach();
     }
 
     pub fn text(&self, cx: &App) -> String {
@@ -686,6 +770,15 @@ fn toggle_comment_edit(text: &str, selection: Range<usize>) -> (Range<usize>, St
     (start..end, replacement, selection)
 }
 
+fn format_scroll_setting(offset: Point<Pixels>) -> String {
+    format!("{},{}", f32::from(offset.x), f32::from(offset.y))
+}
+
+fn parse_scroll_setting(value: &str) -> Option<Point<Pixels>> {
+    let (x, y) = value.split_once(',')?;
+    Some(point(px(x.parse().ok()?), px(y.parse().ok()?)))
+}
+
 /// Status-bar cursor text: `line:column`, plus selection size when `selection` is set.
 fn format_cursor_label(line: usize, column: usize, selection: Option<&str>) -> String {
     let Some(selected) = selection else {
@@ -829,6 +922,13 @@ impl Render for SqlEditor {
                     .min_h_0()
                     // Leaves exactly EDITOR_GAP between the gutter and the text.
                     .pl(gutter.width + EDITOR_GAP - EDITOR_TEXT_INSET)
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| this.save_cursor(cx)),
+                    )
+                    .on_scroll_wheel(cx.listener(|this, _, _, cx| {
+                        this.schedule_scroll_save(cx);
+                    }))
                     .child(Editor::new(&self.editor).bordered(false).size_full())
                     .child(gutter.render(
                         self.editor.clone(),
