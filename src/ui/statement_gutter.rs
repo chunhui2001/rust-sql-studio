@@ -4,7 +4,7 @@ use std::rc::Rc;
 use gpui_kit::component::{ActiveTheme as _, input::EditorState};
 use gpui_kit::*;
 
-use crate::sql::{split_statements, statement_at};
+use crate::sql::{executable_statement_ranges, statement_at};
 use crate::ui::theme;
 
 const MARKER_WIDTH: Pixels = px(2.);
@@ -34,7 +34,7 @@ impl SqlOutline {
             .chain(text.match_indices('\n').map(|(i, _)| i + 1))
             .collect();
         Self {
-            statements: split_statements(text),
+            statements: executable_statement_ranges(text),
             line_starts,
         }
     }
@@ -50,6 +50,38 @@ impl SqlOutline {
     /// Byte range of the statement under `offset`.
     pub fn statement_range_at(&self, offset: usize) -> Option<Range<usize>> {
         Some(self.statements[statement_at(&self.statements, offset)?].clone())
+    }
+
+    /// The closest statement by line distance. Ties resolve to the later statement.
+    pub fn nearest_statement_range(&self, offset: usize) -> Option<Range<usize>> {
+        let line = self.line_of(offset);
+        let mut nearest = None;
+        for range in &self.statements {
+            let first_line = self.line_of(range.start);
+            let last_line = self.line_of(range.end.saturating_sub(1));
+            let distance = if line < first_line {
+                first_line - line
+            } else {
+                line.saturating_sub(last_line)
+            };
+            if nearest.is_none_or(|(_, best_distance)| distance <= best_distance) {
+                nearest = Some((range, distance));
+            }
+        }
+        nearest.map(|(range, _)| range.clone())
+    }
+
+    /// Combined byte range of all statements that overlap `selection`.
+    pub fn statement_range_for_selection(&self, selection: Range<usize>) -> Option<Range<usize>> {
+        let first = self
+            .statements
+            .iter()
+            .position(|range| range.start < selection.end && selection.start < range.end)?;
+        let last = self
+            .statements
+            .iter()
+            .rposition(|range| range.start < selection.end && selection.start < range.end)?;
+        Some(self.statements[first].start..self.statements[last].end)
     }
 
     /// First and last line of the block that runs from the gutter: the selected text
@@ -278,5 +310,34 @@ mod tests {
         let blank = text.find("\n\n").unwrap()..text.find("DELETE").unwrap();
         let caret = text.find("DELETE").unwrap();
         assert_eq!(outline.active_lines(blank.clone(), &text[blank], caret), Some((3, 4)));
+    }
+
+    #[test]
+    fn selection_expands_to_every_overlapping_complete_statement() {
+        let text = "SELECT 1;\n\nSELECT * FROM t;\n\nSELECT 3;";
+        let outline = SqlOutline::new(text);
+
+        let partial = text.find("FROM").unwrap()..text.find("FROM").unwrap() + 2;
+        let range = outline.statement_range_for_selection(partial).unwrap();
+        assert_eq!(&text[range], "SELECT * FROM t;");
+
+        let start = text.find("1;").unwrap();
+        let end = text.find("3;").unwrap() + 1;
+        let range = outline.statement_range_for_selection(start..end).unwrap();
+        assert_eq!(&text[range], "SELECT 1;\n\nSELECT * FROM t;\n\nSELECT 3;");
+    }
+
+    #[test]
+    fn nearest_statement_uses_line_distance_and_prefers_next_on_ties() {
+        let text = "SELECT 1;\n\nSELECT 2;\n\nSELECT 3;";
+        let outline = SqlOutline::new(text);
+
+        let tie_line = text.find("\n\n").unwrap() + 1;
+        let range = outline.nearest_statement_range(tie_line).unwrap();
+        assert_eq!(&text[range], "SELECT 2;");
+
+        let after_all = text.len();
+        let range = outline.nearest_statement_range(after_all).unwrap();
+        assert_eq!(&text[range], "SELECT 3;");
     }
 }

@@ -9,4 +9,6 @@ pub mod variables;
 
 pub use dialect::Dialect;
 pub use formatter::format_sql;
-pub use statements::{executable_statements, split_statements, statement_at};
+pub use statements::{
+    executable_statement_ranges, executable_statements, split_statements, statement_at,
+};

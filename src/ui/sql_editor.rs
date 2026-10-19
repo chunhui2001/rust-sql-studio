@@ -46,8 +46,6 @@ const DEFAULT_SQL: &str = "SELECT id, name\nFROM users\nWHERE age > 18\nORDER BY
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunScope {
     Selection,
-    /// Everything in the editor.
-    All,
     /// The statement under the caret.
     Statement,
 }
@@ -57,6 +55,8 @@ pub enum SqlEditorEvent {
     Run,
     /// Run the selection as one block, or the statement under the caret when nothing is selected.
     RunStatement,
+    /// Run the statement under the caret, ignoring any text selection.
+    RunGutterStatement,
     Check,
     /// Save the editor's text under a name (⌘S).
     Save,
@@ -291,32 +291,86 @@ impl SqlEditor {
         self.editor.read(cx).value().to_string()
     }
 
-    /// The selected text, or all of the editor when nothing is selected, with variables
-    /// substituted. Fails with a message when a variable it uses has no value.
-    pub fn sql_to_run(&self, cx: &App) -> Result<(String, RunScope), String> {
-        let editor = self.editor.read(cx);
-        if editor.selected_range().is_empty() {
-            let sql = editor.value().to_string();
-            return self.substitute(&sql, cx).map(|sql| (sql, RunScope::All));
+    /// Runs complete statements intersecting the selection, or the statement under the
+    /// caret when nothing is selected, with variables substituted.
+    pub fn sql_to_run(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(String, RunScope), String> {
+        let (text, selection, cursor) = {
+            let editor = self.editor.read(cx);
+            (editor.value().to_string(), editor.selected_range(), editor.cursor())
+        };
+        let (range, scope) = if selection.is_empty() {
+            (
+                statement_range_for_cursor(&self.outline, cursor).map(|(range, _)| range),
+                RunScope::Statement,
+            )
+        } else if let Some(range) = self.outline.statement_range_for_selection(selection) {
+            (Some(range), RunScope::Selection)
+        } else {
+            (
+                statement_range_for_cursor(&self.outline, cursor).map(|(range, _)| range),
+                RunScope::Statement,
+            )
+        };
+        if let Some(range) = &range {
+            let editor = self.editor.clone();
+            let selection = range.clone();
+            // TODO: Button handling still clears this deferred selection in the UI; restore it
+            // only after the click/focus sequence has fully settled.
+            window.defer(cx, move |window, cx| {
+                editor.update(cx, |editor, cx| {
+                    editor.focus(window, cx);
+                    editor.set_selected_range(selection, cx);
+                });
+            });
         }
-        let sql = editor.selected_text().to_string();
-        self.substitute(&sql, cx).map(|sql| (sql, RunScope::Selection))
+        let sql = range.map_or("", |range| &text[range]);
+        self.substitute(sql, cx).map(|sql| (sql, scope))
     }
 
     /// The selected text, or the statement under the caret when nothing is selected,
     /// with variables substituted.
-    pub fn statement_to_run(&self, cx: &App) -> Result<(String, RunScope), String> {
-        let editor = self.editor.read(cx);
-        let selected = editor.selected_text().to_string();
+    pub fn statement_to_run(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(String, RunScope), String> {
+        let selected = self.editor.read(cx).selected_text().to_string();
         if !selected.trim().is_empty() {
             return self.substitute(&selected, cx).map(|sql| (sql, RunScope::Selection));
         }
-        let text = editor.value();
-        let sql = self
-            .outline
-            .statement_range_at(editor.cursor())
-            .and_then(|range| text.get(range))
-            .unwrap_or_default();
+        self.gutter_statement_to_run(window, cx)
+    }
+
+    /// Run the statement under the caret, ignoring any selection in the editor.
+    pub fn gutter_statement_to_run(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(String, RunScope), String> {
+        let (text, cursor) = {
+            let editor = self.editor.read(cx);
+            (editor.value().to_string(), editor.cursor())
+        };
+        let selected = statement_range_for_cursor(&self.outline, cursor);
+        let sql = if let Some((range, _)) = selected {
+            let editor = self.editor.clone();
+            let selection = range.clone();
+            // TODO: Button handling still clears this deferred selection in the UI; restore it
+            // only after the click/focus sequence has fully settled.
+            window.defer(cx, move |window, cx| {
+                editor.update(cx, |editor, cx| {
+                    editor.focus(window, cx);
+                    editor.set_selected_range(selection, cx);
+                });
+            });
+            &text[range]
+        } else {
+            ""
+        };
         self.substitute(sql, cx).map(|sql| (sql, RunScope::Statement))
     }
 
@@ -710,6 +764,16 @@ impl SqlEditor {
     }
 }
 
+fn statement_range_for_cursor(
+    outline: &SqlOutline,
+    cursor: usize,
+) -> Option<(std::ops::Range<usize>, bool)> {
+    outline
+        .statement_range_at(cursor)
+        .map(|range| (range, false))
+        .or_else(|| outline.nearest_statement_range(cursor).map(|range| (range, true)))
+}
+
 /// The edit toggling `-- ` comments on the lines touched by `selection`: the range to
 /// replace, its replacement and the selection afterwards. A selection ending at the start
 /// of a line leaves that line alone. Comments go at the smallest indent of the non-blank
@@ -934,7 +998,9 @@ impl Render for SqlEditor {
                         self.editor.clone(),
                         self.outline.clone(),
                         {
-                            let run = cx.listener(|_, _: &(), _, cx| cx.emit(SqlEditorEvent::RunStatement));
+                            let run = cx.listener(|_, _: &(), _, cx| {
+                                cx.emit(SqlEditorEvent::RunGutterStatement)
+                            });
                             move |window: &mut Window, cx: &mut App| run(&(), window, cx)
                         },
                     ))
@@ -1018,7 +1084,11 @@ impl Render for SqlEditor {
 
 #[cfg(test)]
 mod tests {
-    use super::{append_edit, format_cursor_label, line_end, toggle_comment_edit};
+    use super::{
+        append_edit, format_cursor_label, line_end, statement_range_for_cursor,
+        toggle_comment_edit,
+    };
+    use crate::ui::statement_gutter::SqlOutline;
 
     #[test]
     fn cursor_label_reports_selection_size() {
@@ -1034,6 +1104,18 @@ mod tests {
         assert_eq!(
             format_cursor_label(18, 1, Some("one\ntwo\nthree\nfour\nfive\nsix\nseven")),
             "18:1 (7 lines, 33 characters)"
+        );
+    }
+
+    #[test]
+    fn gutter_run_uses_the_statement_under_the_caret() {
+        let text = "SELECT 1;\nSELECT * FROM docker;\nSELECT 3;";
+        let outline = SqlOutline::new(text);
+        let cursor = text.find("docker").unwrap() + 2;
+        let range = statement_range_for_cursor(&outline, cursor).unwrap().0;
+        assert_eq!(
+            &text[range],
+            "SELECT * FROM docker;"
         );
     }
 

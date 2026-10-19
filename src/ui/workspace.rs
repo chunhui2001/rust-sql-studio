@@ -904,6 +904,7 @@ impl Workspace {
     ) {
         let status = match result {
             Ok(result) => {
+                self.show_results_panel(cx);
                 let status = format!(
                     "{label}：{} 行，耗时 {} ms",
                     result.rows.len(),
@@ -1020,11 +1021,21 @@ impl Workspace {
     ) {
         match event {
             SqlEditorEvent::Run => {
-                let sql = self.editor.read(cx).sql_to_run(cx);
+                let sql = self
+                    .editor
+                    .update(cx, |editor, cx| editor.sql_to_run(window, cx));
                 self.run(sql, window, cx)
             }
             SqlEditorEvent::RunStatement => {
-                let sql = self.editor.read(cx).statement_to_run(cx);
+                let sql = self
+                    .editor
+                    .update(cx, |editor, cx| editor.statement_to_run(window, cx));
+                self.run(sql, window, cx)
+            }
+            SqlEditorEvent::RunGutterStatement => {
+                let sql = self
+                    .editor
+                    .update(cx, |editor, cx| editor.gutter_statement_to_run(window, cx));
                 self.run(sql, window, cx)
             }
             SqlEditorEvent::Check => {
@@ -1078,7 +1089,6 @@ impl Workspace {
         if statements.is_empty() {
             let message = match scope {
                 RunScope::Selection => "选中的内容中没有可执行的 SQL",
-                RunScope::All => "编辑区中没有可执行的 SQL",
                 RunScope::Statement => "光标处没有可执行的 SQL",
             };
             self.editor
@@ -1200,6 +1210,7 @@ impl Workspace {
     ) {
         let status = match outcome {
             Ok(run) => {
+                self.show_results_panel(cx);
                 let prefix = match run.executed {
                     1 => String::from("执行成功"),
                     n => format!("已执行 {n} 条语句，最后一条"),
@@ -1231,6 +1242,11 @@ impl Workspace {
         self.editor
             .update(cx, |editor, cx| editor.set_status(status, cx));
         cx.notify();
+    }
+
+    fn show_results_panel(&mut self, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |editor, cx| editor.exit_editor_fullscreen(cx));
     }
 
     /// Opens the row editor once the table's primary key is known.

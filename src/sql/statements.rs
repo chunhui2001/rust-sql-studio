@@ -46,11 +46,19 @@ pub fn split_statements(sql: &str) -> Vec<Range<usize>> {
 /// Statements of `sql` worth sending to a database: those containing more than
 /// comments and semicolons.
 pub fn executable_statements(sql: &str) -> Vec<String> {
-    split_statements(sql)
+    executable_statement_ranges(sql)
         .into_iter()
         .map(|range| &sql[range])
-        .filter(|stmt| has_code(stmt.as_bytes()))
         .map(str::to_string)
+        .collect()
+}
+
+/// Byte ranges of statements worth sending to a database: those containing
+/// more than comments and semicolons.
+pub fn executable_statement_ranges(sql: &str) -> Vec<Range<usize>> {
+    split_statements(sql)
+        .into_iter()
+        .filter(|range| has_code(sql[range.clone()].as_bytes()))
         .collect()
 }
 
