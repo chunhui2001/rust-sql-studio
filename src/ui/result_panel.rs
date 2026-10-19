@@ -33,6 +33,8 @@ use crate::ui::{
     selectable_flash_text, selectable_highlighted_text, selectable_text, thin_icon, unique_icon,
 };
 
+const PLUS_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>"#;
+
 /// Lucide Eye, stroke-width 1 — 「查看」菜单项.
 const EYE_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></svg>"#;
 
@@ -155,11 +157,21 @@ pub struct SaveRowRequest {
     pub details: WeakEntity<RowDetails>,
 }
 
+/// Save a newly entered row from the row-details-style dialog.
+pub struct CreateRowRequest {
+    pub source: Option<ResultSource>,
+    pub changes: Vec<(String, Option<String>)>,
+    /// Open create-row dialog body; failures are shown here instead of closing.
+    pub details: WeakEntity<RowDetails>,
+}
+
 pub enum ResultPanelEvent {
     /// 「删除」 was chosen for the selected row(s).
     DeleteRow(EditRowRequest),
     /// Row-details「保存」: multi-column UPDATE for one row.
     SaveRow(SaveRowRequest),
+    /// Create-row dialog「保存」: INSERT one row.
+    CreateRow(CreateRowRequest),
     /// Re-run the result query and update rows in place (keeps COLUMNS / fullscreen).
     Reload,
     /// Table fullscreen toggled; Workspace should re-layout.
@@ -421,6 +433,9 @@ impl ResultPanel {
                 }
                 set.table.update(cx, |table, cx| {
                     table.delegate_mut().set_primary_key(meta.primary_key);
+                    table
+                        .delegate_mut()
+                        .set_auto_increment_columns(meta.auto_increment_columns);
                     table.delegate_mut().set_unique_columns(meta.unique_columns);
                     table.refresh(cx);
                     cx.notify();
@@ -641,6 +656,164 @@ impl ResultPanel {
         cx.notify();
     }
 
+    /// Dialog: create a new row using the current result's columns.
+    fn open_new_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(set) = &self.result_set else {
+            return;
+        };
+        let source = set.source.clone();
+        let grid = set.table.read(cx).delegate();
+        let columns = grid.columns().to_vec();
+        let primary_key: Vec<bool> = (0..columns.len())
+            .map(|ix| grid.is_primary_key(ix))
+            .collect();
+        let auto_increment: Vec<bool> = (0..columns.len())
+            .map(|ix| grid.is_auto_increment(ix))
+            .collect();
+        let unique: Vec<bool> = (0..columns.len())
+            .map(|ix| grid.is_unique_column(ix))
+            .collect();
+        let values = vec![CellValue::Text(String::new()); columns.len()];
+        let details = cx.new(|cx| {
+            RowDetails::new_for_insert(
+                columns,
+                values,
+                &primary_key,
+                &unique,
+                &auto_increment,
+                window,
+                cx,
+            )
+        });
+        let panel = cx.entity().downgrade();
+        let centering = DialogCentering::default();
+        window.open_dialog(cx, move |dialog, window, cx| {
+            let state = details.read(cx);
+            let expanded = state.feedback_expanded();
+            let feedback = state
+                .feedback()
+                .map(|feedback| (feedback.message.clone(), cx.theme().danger));
+            let save_details = details.clone();
+            let tag_details = details.clone();
+            let panel_save = panel.clone();
+            let source = source.clone();
+            dialog
+                .pt_0()
+                .title(centering.title(dialog_title("新建行", cx)))
+                .w(px(600.))
+                .margin_top(centering.margin_top(window))
+                .opacity(centering.reveal_opacity())
+                .child(details.clone())
+                .footer(
+                    v_flex()
+                        .relative()
+                        .w_full()
+                        .child(centering.footer_probe())
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .items_center()
+                                .justify_end()
+                                .children(feedback.as_ref().map(|_| {
+                                    let tip = if expanded {
+                                        "点击收起详情"
+                                    } else {
+                                        "点击查看详情"
+                                    };
+                                    let danger = cx.theme().danger;
+                                    div()
+                                        .id("create-row-feedback-tag")
+                                        .cursor_pointer()
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .items_center()
+                                                .child(
+                                                    Icon::new(IconName::Info)
+                                                        .xsmall()
+                                                        .text_color(danger),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .text_color(danger)
+                                                        .child("新建失败"),
+                                                ),
+                                        )
+                                        .on_click(move |_, _, cx| {
+                                            _ = tag_details.update(cx, |details, cx| {
+                                                details.toggle_feedback_expanded(cx);
+                                            });
+                                        })
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(tip).build(window, cx)
+                                        })
+                                }))
+                                .child(div().flex_1())
+                                .child(
+                                    Button::new("cancel-create-row")
+                                        .outline()
+                                        .label("取消")
+                                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                                )
+                                .child(
+                                    Button::new("save-create-row")
+                                        .primary()
+                                        .label("新建")
+                                        .on_click(move |_, _, cx| {
+                                            let changes = save_details.read(cx).changes(cx);
+                                            _ = save_details.update(cx, |details, cx| {
+                                                details.clear_feedback(cx);
+                                            });
+                                            _ = panel_save.update(cx, |_, cx| {
+                                                cx.emit(ResultPanelEvent::CreateRow(
+                                                    CreateRowRequest {
+                                                        source: source.clone(),
+                                                        changes,
+                                                        details: save_details.downgrade(),
+                                                    },
+                                                ));
+                                            });
+                                        }),
+                                ),
+                        )
+                        .when(expanded, |this| {
+                            this.children(feedback.map(|(message, color)| {
+                                h_flex()
+                                    .id("create-row-feedback-detail")
+                                    .absolute()
+                                    .left_0()
+                                    .right_0()
+                                    .top_full()
+                                    .mt(px(17.))
+                                    .items_start()
+                                    .gap_1()
+                                    .w_full()
+                                    .min_w_0()
+                                    .pl_3()
+                                    .pr_2()
+                                    .pt_1()
+                                    .pb_2()
+                                    .bg(cx.theme().muted)
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .rounded_b(cx.theme().radius_lg)
+                                    .occlude()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_sm()
+                                            .text_color(color)
+                                            .child(message),
+                                    )
+                            }))
+                        }),
+                )
+        });
+    }
+
     /// Dialog: editable field/value form for one result row, with search.
     fn open_row_details(&mut self, row_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.cell_menu = None;
@@ -776,12 +949,10 @@ impl ResultPanel {
                                     Button::new("save-row-details")
                                         .primary()
                                         .label("保存")
-                                        .on_click(move |_, _, cx| {
+                                        .on_click(move |_, window, cx| {
                                             let changes = details_for_save.read(cx).changes(cx);
                                             if changes.is_empty() {
-                                                _ = details_for_save.update(cx, |details, cx| {
-                                                    details.set_feedback("没有修改", cx);
-                                                });
+                                                window.close_dialog(cx);
                                                 return;
                                             }
                                             _ = details_for_save.update(cx, |details, cx| {
@@ -1707,13 +1878,13 @@ impl Render for ResultPanel {
                                         })),
                                 )
                                 .child(
-                                    Button::new("result-tab-reload")
+                                    Button::new("result-tab-new-row")
                                         .ghost()
                                         .with_size(px(22.))
                                         .p_0()
-                                        .icon(thin_icon(RELOAD_ICON, muted))
-                                        .on_click(cx.listener(|_, _, _, cx| {
-                                            cx.emit(ResultPanelEvent::Reload)
+                                        .icon(thin_icon(PLUS_ICON, muted))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_new_row(window, cx)
                                         })),
                                 )
                                 .child(

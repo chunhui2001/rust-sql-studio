@@ -2345,6 +2345,7 @@ mod tests {
             name: name.into(),
             data_type: String::new(),
             primary_key: false,
+            auto_increment: false,
             unique: false,
         }
     }

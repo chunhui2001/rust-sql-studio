@@ -9,7 +9,7 @@ SERVE_OS    	:= $(shell uname -s | tr '[:upper:]' '[:lower:]')
 TARGETARCH  	?=$(shell uname -m)
 DIST_NAME 		:=$(APP_NAME)-$(SERVE_OS)-$(TARGETARCH)
 
-run:
+run0:
 	cargo run
 
 build0:

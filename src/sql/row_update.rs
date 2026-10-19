@@ -1,4 +1,4 @@
-//! UPDATE and DELETE statements for one result row, keyed by its primary key.
+//! INSERT, UPDATE, and DELETE statements for result rows.
 
 use crate::models::CellValue;
 
@@ -25,6 +25,35 @@ pub fn cell_sql_literal(kind: Dialect, value: &CellValue) -> String {
         CellValue::Float(v) => v.to_string(),
         CellValue::Text(v) => literal(kind, Some(v)),
     }
+}
+
+/// `values` are `(column name, new value)`; `None` means SQL NULL.
+pub fn insert_row_sql(
+    kind: Dialect,
+    database: &str,
+    table: &str,
+    values: &[(String, Option<String>)],
+) -> String {
+    let target = qualified_table(kind, database, table);
+    if values.is_empty() {
+        return match kind {
+            Dialect::MySql => format!("INSERT INTO {target} () VALUES ();"),
+            Dialect::PostgreSql | Dialect::Sqlite => {
+                format!("INSERT INTO {target} DEFAULT VALUES;")
+            }
+        };
+    }
+    let columns = values
+        .iter()
+        .map(|(column, _)| quote_ident(kind, column))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let literals = values
+        .iter()
+        .map(|(_, value)| literal(kind, value.as_deref()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("INSERT INTO {target} ({columns}) VALUES ({literals});")
 }
 
 /// `changes` are `(column, new value)`; `key` is `(primary key column, current value)`.
@@ -111,6 +140,26 @@ mod tests {
         assert_eq!(
             sql,
             "UPDATE \"public\".\"users\"\nSET \"name\" = 'Bob',\n    \"note\" = NULL\nWHERE \"org\" = '1' AND \"id\" = '7';"
+        );
+    }
+
+    #[test]
+    fn builds_insert_with_values_and_defaults() {
+        let values = vec![
+            ("name".into(), Some("O'Brien".into())),
+            ("note".into(), None),
+        ];
+        assert_eq!(
+            insert_row_sql(Dialect::PostgreSql, "app", "users", &values),
+            "INSERT INTO \"public\".\"users\" (\"name\", \"note\") VALUES ('O''Brien', NULL);"
+        );
+        assert_eq!(
+            insert_row_sql(Dialect::MySql, "app", "users", &[]),
+            "INSERT INTO `app`.`users` () VALUES ();"
+        );
+        assert_eq!(
+            insert_row_sql(Dialect::Sqlite, "main", "users", &[]),
+            "INSERT INTO \"users\" DEFAULT VALUES;"
         );
     }
 }

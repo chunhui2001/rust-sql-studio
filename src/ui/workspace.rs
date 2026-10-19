@@ -13,7 +13,7 @@ use gpui_kit::*;
 
 use crate::db;
 use crate::models::{CellValue, ConnectionConfig, QueryResult};
-use crate::sql::row_update::{delete_row_sql, update_row_sql};
+use crate::sql::row_update::{delete_row_sql, insert_row_sql, update_row_sql};
 use crate::sql::source::single_table_source;
 use crate::sql::{Dialect, executable_statements};
 use crate::ui::connection_dialog::ConnectionForm;
@@ -21,7 +21,8 @@ use crate::ui::ddl_panel::{DdlPanel, DdlPanelEvent};
 use crate::ui::history_panel::{HistoryEvent, HistoryPanel};
 use crate::ui::object_tree::{ObjectTree, ObjectTreeEvent, SelectedDatabase};
 use crate::ui::result_panel::{
-    EditRowRequest, ResultPanel, ResultPanelEvent, ResultSource, ResultTab, SaveRowRequest,
+    CreateRowRequest, EditRowRequest, ResultPanel, ResultPanelEvent, ResultSource, ResultTab,
+    SaveRowRequest,
 };
 use crate::ui::row_details::RowDetails;
 use crate::ui::row_editor::{edited_cell, original_text};
@@ -230,6 +231,14 @@ impl Workspace {
                             details: request.details.clone(),
                         };
                         this.save_row(request, window, cx);
+                    }
+                    ResultPanelEvent::CreateRow(request) => {
+                        let request = CreateRowRequest {
+                            source: request.source.clone(),
+                            changes: request.changes.clone(),
+                            details: request.details.clone(),
+                        };
+                        this.create_row(request, window, cx);
                     }
                     ResultPanelEvent::Reload => this.reload_result(window, cx),
                     ResultPanelEvent::ToggleFullscreen => {
@@ -1186,11 +1195,58 @@ impl Workspace {
         }
     }
 
+    /// Inserts a row entered in the result panel's create-row dialog.
+    fn create_row(
+        &mut self,
+        request: CreateRowRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(source) = request.source else {
+            return self.report_row_save_error(
+                Some(&request.details),
+                "无法确定要新建数据的表".into(),
+                cx,
+            );
+        };
+        let sql = insert_row_sql(
+            source.config.kind,
+            &source.database,
+            &source.table,
+            &request.changes,
+        );
+        let details = request.details;
+        self.set_status(format!("正在向 {} 新建数据…", source.table), cx);
+        let run = cx.background_spawn(db::run_statements(
+            source.config.clone(),
+            Some(source.database.to_string()),
+            vec![sql.clone()],
+        ));
+        self.cell_edit_tasks
+            .push(cx.spawn_in(window, async move |this, cx| {
+                let result = run.await;
+                _ = this.update_in(cx, |this, window, cx| match result {
+                    Ok(_) => {
+                        this.history.update(cx, |history, cx| {
+                            history.push(sql, &source.config, source.database.clone(), cx)
+                        });
+                        this.set_status(format!("已在 {} 新建数据", source.table), cx);
+                        window.close_dialog(cx);
+                        this.reload_result(window, cx);
+                    }
+                    Err(error) => {
+                        this.report_row_save_error(Some(&details), format!("{error}"), cx)
+                    }
+                });
+            }));
+    }
+
     /// Saves one or more column changes from the row-details dialog.
     fn save_row(&mut self, request: SaveRowRequest, window: &mut Window, cx: &mut Context<Self>) {
         let details = request.details.clone();
         if request.changes.is_empty() {
-            return self.report_row_save_error(Some(&details), "没有修改".into(), cx);
+            window.close_dialog(cx);
+            return;
         }
         let locate = EditRowRequest {
             source: request.source.clone(),
