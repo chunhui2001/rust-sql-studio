@@ -104,6 +104,9 @@ pub const LAST_CONNECTION_ID_SETTING: &str = "last_connection_id";
 /// Last selected database name (paired with [`LAST_CONNECTION_ID_SETTING`]).
 pub const LAST_DATABASE_SETTING: &str = "last_database";
 
+/// Left sidebar, right detail panel, and bottom terminal visibility.
+pub const WORKSPACE_PANEL_LAYOUT_SETTING: &str = "workspace_panel_layout";
+
 /// How many of the most recent history entries are loaded.
 pub const HISTORY_LIMIT: i64 = 1000;
 

@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, WindowExt as _,
@@ -16,6 +18,7 @@ use crate::models::{CellValue, ConnectionConfig, QueryResult};
 use crate::sql::row_update::{delete_row_sql, insert_row_sql, update_row_sql};
 use crate::sql::source::single_table_source;
 use crate::sql::{Dialect, executable_statements};
+use crate::store::{Store, WORKSPACE_PANEL_LAYOUT_SETTING};
 use crate::ui::connection_dialog::ConnectionForm;
 use crate::ui::ddl_panel::{DdlPanel, DdlPanelEvent};
 use crate::ui::history_panel::{HistoryEvent, HistoryPanel};
@@ -75,6 +78,17 @@ pub struct Workspace {
     detail_open: bool,
     /// Whether the left object-tree sidebar is shown.
     sidebar_open: bool,
+    /// Left/right panel visibility to restore after result-table fullscreen ends.
+    result_fullscreen_panels: Option<(bool, bool)>,
+    /// Store used to persist workspace panel visibility.
+    store: Option<Store>,
+    /// Do not overwrite saved layout until restoration completes.
+    panel_layout_ready: bool,
+    /// A user action happened before the asynchronous layout restore completed.
+    panel_layout_touched: bool,
+    layout_save_task: Option<Task<()>>,
+    _layout_load_task: Option<Task<()>>,
+    _quit: Subscription,
     /// Whether the terminal panel below results is shown.
     terminal_open: bool,
     /// Table lists opened beside the SQL editor, one tab per database.
@@ -123,6 +137,7 @@ impl Workspace {
             )
             .searchable(true)
         });
+        let store = Store::default_location().ok();
 
         let subscriptions = vec![
             // Cursor moves notify the editor; keep the status bar's line:column in sync.
@@ -158,6 +173,7 @@ impl Workspace {
             cx.subscribe(&ddl, |this, _, event: &DdlPanelEvent, cx| match event {
                 DdlPanelEvent::Close => {
                     this.detail_open = false;
+                    this.schedule_panel_layout_save(cx);
                     cx.notify();
                 }
             }),
@@ -166,6 +182,7 @@ impl Workspace {
                 |this, _, event: &TerminalPanelEvent, cx| match event {
                     TerminalPanelEvent::Close => {
                         this.terminal_open = false;
+                        this.schedule_panel_layout_save(cx);
                         cx.notify();
                     }
                     TerminalPanelEvent::ToggleFullscreen => {
@@ -243,10 +260,20 @@ impl Workspace {
                     ResultPanelEvent::Reload => this.reload_result(window, cx),
                     ResultPanelEvent::ToggleFullscreen => {
                         if this.results.read(cx).is_table_fullscreen() {
+                            this.result_fullscreen_panels =
+                                Some((this.sidebar_open, this.detail_open));
+                            this.sidebar_open = false;
+                            this.detail_open = false;
                             this.editor
                                 .update(cx, |editor, cx| editor.exit_editor_fullscreen(cx));
                             this.terminal
                                 .update(cx, |term, cx| term.exit_fullscreen(cx));
+                        } else if let Some((sidebar_open, detail_open)) =
+                            this.result_fullscreen_panels.take()
+                        {
+                            this.sidebar_open = sidebar_open;
+                            this.detail_open = detail_open;
+                            this.schedule_panel_layout_save(cx);
                         }
                         cx.notify();
                     }
@@ -350,7 +377,7 @@ impl Workspace {
 
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
-        Self {
+        let mut this = Self {
             saved,
             focus_handle,
             dialect,
@@ -362,6 +389,29 @@ impl Workspace {
             terminal,
             detail_open: false,
             sidebar_open: true,
+            result_fullscreen_panels: None,
+            store: store.clone(),
+            panel_layout_ready: store.is_none(),
+            panel_layout_touched: false,
+            layout_save_task: None,
+            _layout_load_task: None,
+            _quit: cx.on_app_quit(|this, _| {
+                this.layout_save_task = None;
+                let save = if this.panel_layout_ready || this.panel_layout_touched {
+                    this.store
+                        .clone()
+                        .map(|store| (store, this.persisted_panel_layout()))
+                } else {
+                    None
+                };
+                async move {
+                    if let Some((store, layout)) = save {
+                        _ = store
+                            .set_setting(WORKSPACE_PANEL_LAYOUT_SETTING, &layout)
+                            .await;
+                    }
+                }
+            }),
             terminal_open: false,
             table_lists: Vec::new(),
             main_tab: MainTab::Editor,
@@ -373,7 +423,73 @@ impl Workspace {
             edit_task: None,
             cell_edit_tasks: Vec::new(),
             _subscriptions: subscriptions,
+        };
+        this.restore_panel_layout(window, cx);
+        this
+    }
+
+    fn restore_panel_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(store) = self.store.clone() else {
+            self.panel_layout_ready = true;
+            return;
+        };
+        let load = cx.background_spawn(async move {
+            store
+                .setting(WORKSPACE_PANEL_LAYOUT_SETTING)
+                .await
+                .ok()
+                .flatten()
+                .as_deref()
+                .and_then(parse_panel_layout)
+        });
+        self._layout_load_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let layout = load.await;
+            _ = this.update_in(cx, |this, _, cx| {
+                this.panel_layout_ready = true;
+                if !this.panel_layout_touched {
+                    if let Some((sidebar, detail, terminal)) = layout {
+                        this.sidebar_open = sidebar;
+                        this.detail_open = detail;
+                        this.terminal_open = terminal;
+                    }
+                } else {
+                    this.schedule_panel_layout_save(cx);
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn persisted_panel_layout(&self) -> String {
+        let (sidebar, detail) = self
+            .result_fullscreen_panels
+            .unwrap_or((self.sidebar_open, self.detail_open));
+        format!(
+            "{},{},{}",
+            u8::from(sidebar),
+            u8::from(detail),
+            u8::from(self.terminal_open)
+        )
+    }
+
+    fn schedule_panel_layout_save(&mut self, cx: &mut Context<Self>) {
+        self.panel_layout_touched = true;
+        if !self.panel_layout_ready || self.store.is_none() {
+            return;
         }
+        self.layout_save_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            let saved = this.update(cx, |this, _| {
+                (this.store.clone(), this.persisted_panel_layout())
+            });
+            if let Ok((Some(store), layout)) = saved {
+                _ = store
+                    .set_setting(WORKSPACE_PANEL_LAYOUT_SETTING, &layout)
+                    .await;
+            }
+        }));
     }
 
     /// Shows the database in the header; SQL formatting follows its connection type.
@@ -524,6 +640,7 @@ impl Workspace {
         self.detail_open = true;
         self.ddl
             .update(cx, |ddl, cx| ddl.show(config, database, table, window, cx));
+        self.schedule_panel_layout_save(cx);
         cx.notify();
     }
 
@@ -542,8 +659,7 @@ impl Workspace {
             .update(cx, |term, cx| term.exit_fullscreen(cx));
     }
 
-    /// Hides or shows the left object-tree sidebar.
-    /// In editor/table/terminal fullscreen: exit fullscreen and force the sidebar open.
+    /// Cancels an active drag and lets other Escape handlers run when none is active.
     fn cancel_active_drag(
         &mut self,
         _: &CancelActiveDrag,
@@ -561,30 +677,37 @@ impl Workspace {
         cx.stop_propagation();
     }
 
+    /// Hides or shows the left sidebar; table fullscreen resizes to the remaining center.
     fn toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
-        if self.any_panel_fullscreen(cx) {
+        if self.results.read(cx).is_table_fullscreen() {
+            self.sidebar_open = !self.sidebar_open;
+        } else if self.any_panel_fullscreen(cx) {
             self.exit_all_panel_fullscreen(cx);
             self.sidebar_open = true;
         } else {
             self.sidebar_open = !self.sidebar_open;
         }
+        self.schedule_panel_layout_save(cx);
         cx.notify();
     }
 
     /// Hides the detail panel, or shows it again with what it last showed.
-    /// In editor/table/terminal fullscreen: exit fullscreen and force the detail panel open.
+    /// Table fullscreen keeps its state and resizes to the remaining center area.
     fn toggle_detail_panel(
         &mut self,
         _: &ToggleDetailPanel,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.any_panel_fullscreen(cx) {
+        if self.results.read(cx).is_table_fullscreen() {
+            self.detail_open = !self.detail_open;
+        } else if self.any_panel_fullscreen(cx) {
             self.exit_all_panel_fullscreen(cx);
             self.detail_open = true;
         } else {
             self.detail_open = !self.detail_open;
         }
+        self.schedule_panel_layout_save(cx);
         cx.notify();
     }
 
@@ -611,6 +734,7 @@ impl Workspace {
             self.terminal
                 .update(cx, |term, cx| term.focus_input(window, cx));
         }
+        self.schedule_panel_layout_save(cx);
         cx.notify();
     }
 
@@ -1700,13 +1824,7 @@ impl Render for Workspace {
             .text_color(theme.foreground)
             .child(self.render_header(cx))
             .child(div().flex_1().min_h_0().px_4().pb_2().child(
-                if self.results.read(cx).is_table_fullscreen() {
-                    div()
-                        .size_full()
-                        .min_h_0()
-                        .child(self.results.clone())
-                        .into_any_element()
-                } else if self.editor.read(cx).is_editor_fullscreen() {
+                if self.editor.read(cx).is_editor_fullscreen() {
                     div()
                         .size_full()
                         .min_h_0()
@@ -1735,7 +1853,13 @@ impl Render for Workspace {
                                 .size_range(px(360.)..Pixels::MAX)
                                 .when(self.sidebar_open, |this| this.pl(PANEL_GAP))
                                 .when(self.detail_open, |this| this.pr(PANEL_GAP))
-                                .child(
+                                .child(if self.results.read(cx).is_table_fullscreen() {
+                                    div()
+                                        .size_full()
+                                        .min_h_0()
+                                        .child(self.results.clone())
+                                        .into_any_element()
+                                } else {
                                     v_resizable("workspace-main")
                                         .with_handle_appearance(resize_grip::three_dots())
                                         .child(
@@ -1760,8 +1884,9 @@ impl Render for Workspace {
                                                     .pt(PANEL_GAP)
                                                     .child(self.terminal.clone()),
                                             )
-                                        }),
-                                ),
+                                        })
+                                        .into_any_element()
+                                }),
                         )
                         .when(self.detail_open, |this| {
                             this.child(
@@ -1784,6 +1909,38 @@ enum MainTab {
     Editor,
     /// The table list at this index of `Workspace::table_lists`.
     Tables(usize),
+}
+
+fn parse_panel_layout(value: &str) -> Option<(bool, bool, bool)> {
+    let mut parts = value.split(',');
+    let parse = |value: Option<&str>| match value? {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    };
+    let layout = (
+        parse(parts.next()),
+        parse(parts.next()),
+        parse(parts.next()),
+    );
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((layout.0?, layout.1?, layout.2?))
+}
+
+#[cfg(test)]
+mod panel_layout_tests {
+    use super::parse_panel_layout;
+
+    #[test]
+    fn parses_panel_visibility_settings() {
+        assert_eq!(parse_panel_layout("1,0,1"), Some((true, false, true)));
+        assert_eq!(parse_panel_layout("0,0,0"), Some((false, false, false)));
+        assert_eq!(parse_panel_layout("1,1"), None);
+        assert_eq!(parse_panel_layout("1,2,0"), None);
+        assert_eq!(parse_panel_layout("1,0,1,1"), None);
+    }
 }
 
 /// Where the rows of a single-table query come from, for editing them.
