@@ -1106,21 +1106,40 @@ impl ObjectTree {
         ) {
             return;
         }
+        self.load_columns(table_id, false, cx);
+    }
+
+    /// Discards cached column metadata and reloads it from the database.
+    fn refresh_table_columns(&mut self, table_id: SharedString, cx: &mut Context<Self>) {
+        let Some((_, database, table)) = self.table_parts(&table_id) else {
+            return;
+        };
+        self.column_tasks.remove(&table_id);
+        self.column_cache.remove(&table_id);
+        self.clear_column_selection_under(&table_id);
+        cx.emit(ObjectTreeEvent::Status(
+            format!("正在刷新 {database}.{table} 的字段结构…").into(),
+        ));
+        self.load_columns(table_id, true, cx);
+    }
+
+    fn load_columns(&mut self, table_id: SharedString, refreshing: bool, cx: &mut Context<Self>) {
         let Some(config) = self.config_of(&table_id) else {
             return;
         };
-        let mut parts = table_id.splitn(3, '/');
-        let (Some(_), Some(database), Some(table)) = (parts.next(), parts.next(), parts.next())
-        else {
+        let Some((_, database, table)) = self.table_parts(&table_id) else {
             return;
         };
-        let database = database.to_string();
-        let table = table.to_string();
+        let (database, table) = (database.to_string(), table.to_string());
         self.column_cache
             .insert(table_id.clone(), ColumnState::Loading);
         self.rebuild(cx);
 
-        let load = cx.background_spawn(db::table_columns(config, database, table));
+        let load = cx.background_spawn(db::table_columns(
+            config,
+            database.clone(),
+            table.clone(),
+        ));
         let task_id = table_id.clone();
         let task = cx.spawn(async move |this, cx| {
             let result = load.await;
@@ -1128,9 +1147,25 @@ impl ObjectTree {
                 this.column_tasks.remove(&task_id);
                 match result {
                     Ok(cols) => {
+                        if refreshing {
+                            cx.emit(ObjectTreeEvent::Status(
+                                format!(
+                                    "已刷新 {}.{} 的字段结构 · {} 列",
+                                    database,
+                                    table,
+                                    cols.len()
+                                )
+                                .into(),
+                            ));
+                        }
                         this.column_cache.insert(task_id, ColumnState::Ready(cols));
                     }
                     Err(error) => {
+                        if refreshing {
+                            cx.emit(ObjectTreeEvent::Status(
+                                format!("刷新 {database}.{table} 的字段结构失败：{error}").into(),
+                            ));
+                        }
                         this.column_cache
                             .insert(task_id, ColumnState::Failed(error.into()));
                     }
@@ -1139,6 +1174,16 @@ impl ObjectTree {
             });
         });
         self.column_tasks.insert(table_id, task);
+    }
+
+    fn table_parts<'a>(&self, table_id: &'a str) -> Option<(&'a str, &'a str, &'a str)> {
+        let mut parts = table_id.splitn(3, '/');
+        let (Some(connection), Some(database), Some(table)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            return None;
+        };
+        Some((connection, database, table))
     }
 
     fn open_table(&self, item: &TreeItem, cx: &mut Context<Self>) {
@@ -2212,9 +2257,13 @@ impl Render for ObjectTree {
                                     })
                                     .when(is_database || is_table, |this| {
                                         let (open, node_id) = (open.clone(), item.id.clone());
+                                        let refresh_table = open.clone();
+                                        let table_id = item.id.clone();
                                         // Keeps the press from reaching the row (expand / open table).
                                         this.child(
                                             div()
+                                                .flex()
+                                                .items_center()
                                                 .flex_none()
                                                 .when(!searching, |this| {
                                                     this.invisible()
@@ -2222,6 +2271,24 @@ impl Render for ObjectTree {
                                                 })
                                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                     cx.stop_propagation()
+                                                })
+                                                .when(is_table, |this| {
+                                                    this.child(
+                                                        Button::new(("refresh-columns", ix))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .icon(Icon::new(IconName::RefreshCw))
+                                                            .on_click(move |_, _, cx| {
+                                                                cx.stop_propagation();
+                                                                _ = refresh_table
+                                                                    .update(cx, |tree, cx| {
+                                                                        tree.refresh_table_columns(
+                                                                            table_id.clone(),
+                                                                            cx,
+                                                                        );
+                                                                    });
+                                                            }),
+                                                    )
                                                 })
                                                 .child(
                                                     Button::new(("search-children", ix))
