@@ -725,16 +725,29 @@ impl Render for TableStructure {
                     .child(div().text_base().child(format!("{} · 表结构", self.table)))
                     .child(div().flex_1())
                     .child(
-                        h_flex().items_center().gap_1().child(
-                            Button::new("table-structure-refresh")
-                                .ghost()
-                                .with_size(px(20.))
-                                .p_0()
-                                .icon(thin_icon(RELOAD_ICON, muted))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.load(window, cx);
-                                })),
-                        ),
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("add-table-column")
+                                    .ghost()
+                                    .xsmall()
+                                    .disabled(self.loading)
+                                    .icon(Icon::new(IconName::Plus))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_column(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("table-structure-refresh")
+                                    .ghost()
+                                    .with_size(px(20.))
+                                    .p_0()
+                                    .icon(thin_icon(RELOAD_ICON, muted))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.load(window, cx);
+                                    })),
+                            ),
                     ),
             )
             .child(
@@ -772,19 +785,7 @@ impl Render for TableStructure {
                                             .child(div().w(px(220.)).pl_2().child("字段类型"))
                                             .child(div().w(px(72.)).pl_2().child("非空"))
                                             .child(div().w(px(180.)).pl_2().child("默认值"))
-                                            .child(div().flex_1().pl_2().child("字段注释说明"))
-                                            .child(
-                                                Button::new("add-table-column")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .disabled(self.loading)
-                                                    .icon(Icon::new(IconName::Plus))
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.add_column(window, cx);
-                                                        },
-                                                    )),
-                                            ),
+                                            .child(div().flex_1().pl_2().child("字段注释说明")),
                                     )
                                     .child(
                                         v_flex()
