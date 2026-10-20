@@ -10,7 +10,10 @@ use crate::sql::Dialect;
 pub fn logo(dialect: Dialect) -> Icon {
     let (svg, color): (&[u8], u32) = match dialect {
         Dialect::MySql => (include_bytes!("../../assets/brands/mysql-v2.svg"), 0x00618A),
-        Dialect::PostgreSql => (include_bytes!("../../assets/brands/postgresql.svg"), 0x4169E1),
+        Dialect::PostgreSql => (
+            include_bytes!("../../assets/brands/postgresql.svg"),
+            0x4169E1,
+        ),
         Dialect::Sqlite => (include_bytes!("../../assets/brands/sqlite.svg"), 0x003B57),
     };
     Icon::default().data(svg).text_color(rgb(color)).small()

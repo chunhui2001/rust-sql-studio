@@ -16,14 +16,12 @@ use std::collections::{HashMap, HashSet};
 
 use crate::db::{self, DatabaseSchema, TableColumn};
 use crate::models::{ConnectionConfig, ConnectionTarget};
-use crate::store::{
-    self, LAST_CONNECTION_ID_SETTING, LAST_DATABASE_SETTING, Store,
-};
+use crate::store::{self, LAST_CONNECTION_ID_SETTING, LAST_DATABASE_SETTING, Store};
 use crate::ui::connection_dialog::ConnectionForm;
+use crate::ui::dialog_center::DialogCentering;
 use crate::ui::table_drag::{DraggedColumns, DraggedTable};
 use crate::ui::table_list::match_ranges;
 use crate::ui::theme as ui_theme;
-use crate::ui::dialog_center::DialogCentering;
 use crate::ui::{
     brand, card, card_title, copy_icon, dialog_title, key_icon, selectable_text, unique_icon,
 };
@@ -397,9 +395,7 @@ impl ObjectTree {
                 store
                     .set_setting(LAST_CONNECTION_ID_SETTING, &store_id.to_string())
                     .await?;
-                store
-                    .set_setting(LAST_DATABASE_SETTING, &database)
-                    .await?;
+                store.set_setting(LAST_DATABASE_SETTING, &database).await?;
                 Ok(())
             },
             cx,
@@ -453,12 +449,7 @@ impl ObjectTree {
         }));
     }
 
-    fn begin_restore_selection(
-        &mut self,
-        store_id: i64,
-        database: String,
-        cx: &mut Context<Self>,
-    ) {
+    fn begin_restore_selection(&mut self, store_id: i64, database: String, cx: &mut Context<Self>) {
         let Some(conn) = self
             .connections
             .iter()
@@ -1140,11 +1131,7 @@ impl ObjectTree {
             .insert(table_id.clone(), ColumnState::Loading);
         self.rebuild(cx);
 
-        let load = cx.background_spawn(db::table_columns(
-            config,
-            database.clone(),
-            table.clone(),
-        ));
+        let load = cx.background_spawn(db::table_columns(config, database.clone(), table.clone()));
         let task_id = table_id.clone();
         let task = cx.spawn(async move |this, cx| {
             let result = load.await;
@@ -1686,15 +1673,13 @@ impl ObjectTree {
                             _ = detail.update(cx, |tree, cx| tree.show_table_detail(&item, cx));
                         }),
                 )
-                .item(
-                    PopupMenuItem::new("表结构")
-                        .icon(IconName::List)
-                        .on_click(move |_, _, cx| {
-                            _ = structure.update(cx, |tree, cx| {
-                                tree.show_table_structure(&structure_item, cx)
-                            });
-                        }),
-                );
+                .item(PopupMenuItem::new("表结构").icon(IconName::List).on_click(
+                    move |_, _, cx| {
+                        _ = structure.update(cx, |tree, cx| {
+                            tree.show_table_structure(&structure_item, cx)
+                        });
+                    },
+                ));
         }
         if entry.depth() == 1 {
             let (open, refresh, item) = (this.clone(), this.clone(), entry.item().clone());
@@ -2310,13 +2295,15 @@ impl Render for ObjectTree {
                                                             .icon(Icon::new(IconName::RefreshCw))
                                                             .on_click(move |_, _, cx| {
                                                                 cx.stop_propagation();
-                                                                _ = refresh_table
-                                                                    .update(cx, |tree, cx| {
+                                                                _ = refresh_table.update(
+                                                                    cx,
+                                                                    |tree, cx| {
                                                                         tree.refresh_table_columns(
                                                                             table_id.clone(),
                                                                             cx,
                                                                         );
-                                                                    });
+                                                                    },
+                                                                );
                                                             }),
                                                     )
                                                 })

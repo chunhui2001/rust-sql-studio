@@ -6,24 +6,24 @@ use std::time::Duration;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::v_flex;
 use gpui_kit::component::{
+    ActiveTheme as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Editor, EditorState, Input, InputEvent, InputState},
     menu::{PopupMenu, PopupMenuItem},
-    ActiveTheme as _, Icon, Sizable as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::db;
-use crate::sql::templates::{qualified_table, table_statement, Template};
+use crate::sql::templates::{Template, qualified_table, table_statement};
 use crate::sql::variables::{self, Variable};
-use crate::sql::{executable_statements, format_sql, split_statements, Dialect};
+use crate::sql::{Dialect, executable_statements, format_sql, split_statements};
 use crate::store::{
-    Store, EDITOR_SQL_CURSOR_SETTING, EDITOR_SQL_SCROLL_SETTING, EDITOR_SQL_SETTING,
+    EDITOR_SQL_CURSOR_SETTING, EDITOR_SQL_SCROLL_SETTING, EDITOR_SQL_SETTING, Store,
 };
 use crate::ui::selectable_text;
-use crate::ui::statement_gutter::{Gutter, SqlOutline, EDITOR_TEXT_INSET};
+use crate::ui::statement_gutter::{EDITOR_TEXT_INSET, Gutter, SqlOutline};
 use crate::ui::table_drag::{DraggedColumns, DraggedTable};
 
 /// Space between the line-number gutter and the SQL text, equal to the

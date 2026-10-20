@@ -3,13 +3,13 @@ pub mod connection_dialog;
 pub mod ddl_panel;
 pub mod dialog_center;
 pub mod history_panel;
-pub mod saved_sql_panel;
 pub mod object_tree;
 pub mod resize_grip;
 pub mod result_grid;
 pub mod result_panel;
 pub mod row_details;
 pub mod row_editor;
+pub mod saved_sql_panel;
 pub mod sql_editor;
 pub mod statement_gutter;
 pub mod table_drag;
@@ -31,6 +31,7 @@ use crate::ui::theme as ui_theme;
 
 /// Same as kit `copy`, but stroke-width 1 (one px thinner).
 const COPY_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>"#;
+const PLUS_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>"#;
 /// Lucide Maximize2 / Minimize2, stroke-width 1.
 const MAXIMIZE_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" x2="14" y1="3" y2="10"/><line x1="3" x2="10" y1="21" y2="14"/></svg>"#;
 const MINIMIZE_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" x2="21" y1="10" y2="3"/><line x1="3" x2="10" y1="21" y2="14"/></svg>"#;
@@ -48,6 +49,10 @@ const CHECK_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24"
 /// Copy-button glyph with a thinner stroke; color comes from the button (`muted` → `foreground` on hover).
 pub fn copy_icon() -> Icon {
     Icon::default().data(COPY_ICON)
+}
+
+pub fn plus_icon(color: Hsla) -> Icon {
+    thin_icon(PLUS_ICON, color)
 }
 
 /// Panel maximize/minimize glyphs with a thinner stroke.
@@ -135,11 +140,7 @@ pub fn selectable_text(id: impl Into<ElementId>, text: &str) -> TextView {
 }
 
 /// Selectable text; when `query` is non-empty, matches are highlighted (inline code style).
-pub fn selectable_highlighted_text(
-    id: impl Into<ElementId>,
-    text: &str,
-    query: &str,
-) -> TextView {
+pub fn selectable_highlighted_text(id: impl Into<ElementId>, text: &str, query: &str) -> TextView {
     let view = TextView::markdown(id, highlighted_markdown(text, query))
         .selectable(true)
         .selection_format(SelectionFormat::Plain);

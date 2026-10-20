@@ -118,8 +118,14 @@ impl TableList {
 /// A header toggle switching to `view`; highlighted while `view` is the current one.
 fn view_button(view: TableView, current: TableView, cx: &mut Context<TableList>) -> Button {
     let (id, svg): (&str, &[u8]) = match view {
-        TableView::Grid => ("table-view-grid", include_bytes!("../../assets/icons/layout-grid.svg")),
-        TableView::List => ("table-view-list", include_bytes!("../../assets/icons/layout-list.svg")),
+        TableView::Grid => (
+            "table-view-grid",
+            include_bytes!("../../assets/icons/layout-grid.svg"),
+        ),
+        TableView::List => (
+            "table-view-list",
+            include_bytes!("../../assets/icons/layout-list.svg"),
+        ),
     };
     Button::new(id)
         .ghost()
@@ -144,7 +150,10 @@ pub(crate) fn match_ranges(text: &str, query: &str) -> Vec<Range<usize>> {
     for (start, ch) in text.char_indices() {
         for lower in ch.to_lowercase() {
             lowered.push(lower);
-            origin.extend(std::iter::repeat_n((start, start + ch.len_utf8()), lower.len_utf8()));
+            origin.extend(std::iter::repeat_n(
+                (start, start + ch.len_utf8()),
+                lower.len_utf8(),
+            ));
         }
     }
 
@@ -265,9 +274,9 @@ impl Render for TableList {
                     })
                     .child(Icon::new(IconName::Table).small().text_color(muted))
                     .child(div().flex_1().min_w_0().truncate().child(label))
-                    .on_click(cx.listener(move |this, event, _, cx| {
-                        this.on_table_click(ix, event, cx)
-                    }))
+                    .on_click(
+                        cx.listener(move |this, event, _, cx| this.on_table_click(ix, event, cx)),
+                    )
             });
             div()
                 .id("table-grid")

@@ -1,6 +1,5 @@
-use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IndexPath, Sizable as _,
+    ActiveTheme as _, Disableable as _, IndexPath, Sizable as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     combobox::{Combobox, ComboboxEvent, ComboboxState},
@@ -19,7 +18,7 @@ use crate::db::{self, TableColumn, TableKeyRow};
 use crate::models::ConnectionConfig;
 use crate::ui::resize_grip;
 use crate::ui::result_panel::RELOAD_ICON;
-use crate::ui::{check_icon, fk_icon, index_icon, key_icon, thin_icon, unique_icon};
+use crate::ui::{check_icon, fk_icon, index_icon, key_icon, plus_icon, thin_icon, unique_icon};
 
 /// Header fill: one step darker than the interface's main gray.
 const BAND_BG: Hsla = hsla(0., 0., 0.92, 1.);
@@ -57,6 +56,8 @@ pub struct TableStructure {
     table: SharedString,
     columns: Vec<EditableColumn>,
     keys: Vec<KeyRow>,
+    columns_scroll: ScrollHandle,
+    keys_scroll: ScrollHandle,
     loading: bool,
     error: Option<SharedString>,
     _load_task: Option<Task<()>>,
@@ -76,6 +77,8 @@ impl TableStructure {
             table,
             columns: Vec::new(),
             keys: Vec::new(),
+            columns_scroll: ScrollHandle::new(),
+            keys_scroll: ScrollHandle::new(),
             loading: true,
             error: None,
             _load_task: None,
@@ -126,6 +129,7 @@ impl TableStructure {
             default_value: None,
         };
         self.columns.push(self.editable_column(column, window, cx));
+        self.columns_scroll.scroll_to_bottom();
         cx.notify();
     }
 
@@ -165,6 +169,7 @@ impl TableStructure {
             cx,
         );
         self.keys.push(row);
+        self.keys_scroll.scroll_to_bottom();
         cx.notify();
     }
 
@@ -731,9 +736,10 @@ impl Render for TableStructure {
                             .child(
                                 Button::new("add-table-column")
                                     .ghost()
-                                    .xsmall()
+                                    .with_size(px(24.))
+                                    .p_0()
                                     .disabled(self.loading)
-                                    .icon(Icon::new(IconName::Plus))
+                                    .icon(plus_icon(muted))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.add_column(window, cx);
                                     })),
@@ -793,6 +799,7 @@ impl Render for TableStructure {
                                             .flex_1()
                                             .min_h_0()
                                             .overflow_y_scroll()
+                                            .track_scroll(&self.columns_scroll)
                                             .children(rows),
                                     ),
                             ),
@@ -822,9 +829,10 @@ impl Render for TableStructure {
                                                 .child(
                                                     Button::new("add-table-index")
                                                         .ghost()
-                                                        .xsmall()
+                                                        .with_size(px(24.))
+                                                        .p_0()
                                                         .disabled(self.loading)
-                                                        .icon(Icon::new(IconName::Plus))
+                                                        .icon(plus_icon(muted))
                                                         .on_click(cx.listener(
                                                             |this, _, window, cx| {
                                                                 this.add_index(window, cx);
@@ -904,6 +912,7 @@ impl Render for TableStructure {
                                                 .flex_1()
                                                 .min_h_0()
                                                 .overflow_y_scroll()
+                                                .track_scroll(&self.keys_scroll)
                                                 .children(key_rows),
                                         )
                                         .when(

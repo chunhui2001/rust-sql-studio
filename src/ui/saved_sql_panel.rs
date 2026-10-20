@@ -74,10 +74,15 @@ impl SavedSqlPanel {
                         Ok(saved) => {
                             let ids: Vec<_> = this.entries.iter().map(|e| e.id).collect();
                             this.entries.extend(
-                                saved.into_iter().map(Entry::from).filter(|e| !ids.contains(&e.id)),
+                                saved
+                                    .into_iter()
+                                    .map(Entry::from)
+                                    .filter(|e| !ids.contains(&e.id)),
                             );
                         }
-                        Err(error) => this.error = Some(format!("读取已保存的 SQL 失败：{error}").into()),
+                        Err(error) => {
+                            this.error = Some(format!("读取已保存的 SQL 失败：{error}").into())
+                        }
                     }
                     cx.notify();
                 });
@@ -149,8 +154,11 @@ impl SavedSqlPanel {
                         .when(overwrites, |this| {
                             this.child(
                                 div().text_xs().text_color(warning).child(
-                                    selectable_text("save-sql-overwrite", "已有同名的 SQL，保存后将覆盖它")
-                                        .text_xs(),
+                                    selectable_text(
+                                        "save-sql-overwrite",
+                                        "已有同名的 SQL，保存后将覆盖它",
+                                    )
+                                    .text_xs(),
                                 ),
                             )
                         }),
@@ -228,8 +236,12 @@ impl SavedSqlPanel {
 impl Render for SavedSqlPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (muted, hover, foreground, danger) =
-            (theme.muted_foreground, theme.list_hover, theme.foreground, theme.danger);
+        let (muted, hover, foreground, danger) = (
+            theme.muted_foreground,
+            theme.list_hover,
+            theme.foreground,
+            theme.danger,
+        );
         let mono = theme.mono_font_family.clone();
 
         let error = self.error.clone().map(|error| {
@@ -337,11 +349,11 @@ impl Render for SavedSqlPanel {
                             }),
                     )
                     .item(
-                        PopupMenuItem::new("删除")
-                            .icon(IconName::Trash)
-                            .on_click(move |_, _, cx| {
+                        PopupMenuItem::new("删除").icon(IconName::Trash).on_click(
+                            move |_, _, cx| {
                                 _ = panel.update(cx, |this, cx| this.delete(id, cx));
-                            }),
+                            },
+                        ),
                     )
                 })
         });

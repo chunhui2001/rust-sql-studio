@@ -3,10 +3,10 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, IndexPath, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
+    combobox::{Combobox, ComboboxState},
     form::{field, v_form},
     h_flex,
     input::{Input, InputEvent, InputState},
-    combobox::{Combobox, ComboboxState},
     searchable_list::SearchableVec,
     tooltip::Tooltip,
     v_flex,
@@ -54,9 +54,17 @@ impl ConnectionForm {
         cx: &mut Context<Self>,
     ) -> Self {
         let kind = config.map_or(kind, |c| c.kind);
-        let default_port = kind.default_port().map(|p| p.to_string()).unwrap_or_default();
-        let (mut host, mut port, mut user, mut password, mut path) =
-            ("localhost".to_string(), default_port, String::new(), String::new(), String::new());
+        let default_port = kind
+            .default_port()
+            .map(|p| p.to_string())
+            .unwrap_or_default();
+        let (mut host, mut port, mut user, mut password, mut path) = (
+            "localhost".to_string(),
+            default_port,
+            String::new(),
+            String::new(),
+            String::new(),
+        );
         let mut selected = Vec::new();
         let mut save_password = true;
         match config.map(|c| &c.target) {
@@ -139,7 +147,9 @@ impl ConnectionForm {
         on_save: impl Fn(ConnectionConfig, &mut Window, &mut App) + 'static,
     ) {
         let form = cx.new(|cx| Self::new(kind, None, window, cx));
-        form.update(cx, |form, cx| form.name.update(cx, |s, cx| s.focus(window, cx)));
+        form.update(cx, |form, cx| {
+            form.name.update(cx, |s, cx| s.focus(window, cx))
+        });
         Self::show(form, "新建数据库连接", "保存", window, cx, on_save);
     }
 
@@ -230,10 +240,7 @@ impl ConnectionForm {
                                                         .text_color(color),
                                                 )
                                                 .child(
-                                                    div()
-                                                        .text_sm()
-                                                        .text_color(color)
-                                                        .child(label),
+                                                    div().text_sm().text_color(color).child(label),
                                                 ),
                                         )
                                         .on_click(move |_, _, cx| {
@@ -256,7 +263,11 @@ impl ConnectionForm {
                                 .child(
                                     Button::new("test-connection")
                                         .outline()
-                                        .label(if testing { "测试中…" } else { "测试连接" })
+                                        .label(if testing {
+                                            "测试中…"
+                                        } else {
+                                            "测试连接"
+                                        })
                                         .loading(testing)
                                         .on_click(move |_, window, cx| {
                                             test_form.update(cx, |form, cx| {
@@ -264,18 +275,16 @@ impl ConnectionForm {
                                             });
                                         }),
                                 )
-                                .child(
-                                    Button::new("save").primary().label(save_label).on_click(
-                                        move |_, window, cx| {
-                                            if let Some(config) =
-                                                save_form.update(cx, |form, cx| form.submit(cx))
-                                            {
-                                                window.close_dialog(cx);
-                                                on_save(config, window, cx);
-                                            }
-                                        },
-                                    ),
-                                ),
+                                .child(Button::new("save").primary().label(save_label).on_click(
+                                    move |_, window, cx| {
+                                        if let Some(config) =
+                                            save_form.update(cx, |form, cx| form.submit(cx))
+                                        {
+                                            window.close_dialog(cx);
+                                            on_save(config, window, cx);
+                                        }
+                                    },
+                                )),
                         )
                         .when(expanded, |this| {
                             // Out of flow so expand/collapse does not change Positioner size.
@@ -334,8 +343,15 @@ impl ConnectionForm {
     }
 
     fn set_kind(&mut self, kind: Dialect, window: &mut Window, cx: &mut Context<Self>) {
-        let old_port = self.kind.default_port().map(|p| p.to_string()).unwrap_or_default();
-        let new_port = kind.default_port().map(|p| p.to_string()).unwrap_or_default();
+        let old_port = self
+            .kind
+            .default_port()
+            .map(|p| p.to_string())
+            .unwrap_or_default();
+        let new_port = kind
+            .default_port()
+            .map(|p| p.to_string())
+            .unwrap_or_default();
         // Follow the default port unless the user typed a custom one.
         self.port.update(cx, |port, cx| {
             let current = port.value();
@@ -361,7 +377,12 @@ impl ConnectionForm {
     }
 
     /// Replaces the dropdown options, keeping selected entries that still exist.
-    fn set_databases(&mut self, databases: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+    fn set_databases(
+        &mut self,
+        databases: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let selected = self.databases.read(cx).selected_values();
         let items: Vec<SharedString> = databases.into_iter().map(Into::into).collect();
         self.databases.update(cx, |combobox, cx| {
@@ -383,12 +404,7 @@ impl ConnectionForm {
 
     /// When `expand` is false (opening edit), show the Info label but leave
     /// the detail tip row collapsed for both success and failure.
-    fn test_connection(
-        &mut self,
-        expand: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn test_connection(&mut self, expand: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.test_task.is_some() {
             return;
         }
@@ -426,11 +442,7 @@ impl ConnectionForm {
                         this.set_feedback(Feedback::Success(message.into()), expand, cx);
                     }
                     Err(error) => {
-                        this.set_feedback(
-                            Feedback::Error(format!("{error}").into()),
-                            expand,
-                            cx,
-                        );
+                        this.set_feedback(Feedback::Error(format!("{error}").into()), expand, cx);
                     }
                 }
             });
@@ -507,7 +519,8 @@ impl ConnectionForm {
                     && let Some(stem) = path.file_stem()
                 {
                     let stem = stem.to_string_lossy().to_string();
-                    this.name.update(cx, |input, cx| input.set_value(stem, window, cx));
+                    this.name
+                        .update(cx, |input, cx| input.set_value(stem, window, cx));
                 }
                 this.feedback = None;
                 cx.notify();
@@ -537,7 +550,12 @@ impl Render for ConnectionForm {
 
         v_form()
             .child(field().label("类型").child(self.render_kind_selector(cx)))
-            .child(field().label("名称").required(true).child(Input::new(&self.name)))
+            .child(
+                field()
+                    .label("名称")
+                    .required(true)
+                    .child(Input::new(&self.name)),
+            )
             .child(
                 field()
                     .label("文件路径")
@@ -549,9 +567,9 @@ impl Render for ConnectionForm {
                                 .ghost()
                                 .xsmall()
                                 .icon(Icon::new(IconName::FolderOpen))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.browse_file(window, cx)
-                                })),
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.browse_file(window, cx)),
+                                ),
                         ),
                     ),
             )
@@ -594,29 +612,26 @@ impl Render for ConnectionForm {
                 ),
             )
             .child(
-                field()
-                    .label("数据库")
-                    .visible(!is_file)
-                    .child(
-                        Combobox::new(&self.databases)
-                            .placeholder("可选，测试连接后可多选；不选则显示全部")
-                            .search_placeholder("搜索数据库")
-                            .cleanable(true)
-                            .menu_max_h(px(240.))
-                            .empty(|_, cx| {
-                                div()
-                                    .p_2()
-                                    .text_sm()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(
-                                        selectable_text(
-                                            "databases-empty",
-                                            "请先点击「测试连接」加载数据库列表",
-                                        )
-                                        .text_sm(),
+                field().label("数据库").visible(!is_file).child(
+                    Combobox::new(&self.databases)
+                        .placeholder("可选，测试连接后可多选；不选则显示全部")
+                        .search_placeholder("搜索数据库")
+                        .cleanable(true)
+                        .menu_max_h(px(240.))
+                        .empty(|_, cx| {
+                            div()
+                                .p_2()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(
+                                    selectable_text(
+                                        "databases-empty",
+                                        "请先点击「测试连接」加载数据库列表",
                                     )
-                            }),
-                    ),
+                                    .text_sm(),
+                                )
+                        }),
+                ),
             )
     }
 }

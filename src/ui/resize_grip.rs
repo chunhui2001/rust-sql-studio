@@ -35,44 +35,44 @@ fn render_dots(handle: &ResizeHandleContext, cx: &App) -> AnyElement {
     let overhang = (DOT_SIZE - px(1.)) * -0.5;
 
     match handle.axis() {
-        Axis::Horizontal => div()
-            .flex_none()
-            .flex()
-            .w(px(1.))
-            .h_full()
-            .items_center()
-            .child(
-                v_flex()
-                    .flex_none()
-                    .gap(DOT_GAP)
-                    .ml(overhang)
-                    .children([dot(), dot(), dot()]),
-            )
-            .into_any_element(),
-        Axis::Vertical => div()
-            .flex_none()
-            .flex()
-            .h(px(1.))
-            .w_full()
-            .items_start()
-            .justify_center()
-            .child(
-                h_flex()
-                    .flex_none()
-                    .gap(DOT_GAP)
-                    .mt(overhang)
-                    .children([dot(), dot(), dot()]),
-            )
-            .into_any_element(),
+        Axis::Horizontal => {
+            div()
+                .flex_none()
+                .flex()
+                .w(px(1.))
+                .h_full()
+                .items_center()
+                .child(v_flex().flex_none().gap(DOT_GAP).ml(overhang).children([
+                    dot(),
+                    dot(),
+                    dot(),
+                ]))
+                .into_any_element()
+        }
+        Axis::Vertical => {
+            div()
+                .flex_none()
+                .flex()
+                .h(px(1.))
+                .w_full()
+                .items_start()
+                .justify_center()
+                .child(h_flex().flex_none().gap(DOT_GAP).mt(overhang).children([
+                    dot(),
+                    dot(),
+                    dot(),
+                ]))
+                .into_any_element()
+        }
     }
 }
 
 fn render_line_with_dots(handle: &ResizeHandleContext, cx: &App) -> AnyElement {
     let line_color = match handle.state() {
         ResizeHandleState::Idle => cx.theme().border,
-        ResizeHandleState::Hovered
-        | ResizeHandleState::Pressed
-        | ResizeHandleState::Dragging => cx.theme().muted_foreground.opacity(0.7),
+        ResizeHandleState::Hovered | ResizeHandleState::Pressed | ResizeHandleState::Dragging => {
+            cx.theme().muted_foreground.opacity(0.7)
+        }
     };
     let dot_opacity = match handle.state() {
         ResizeHandleState::Idle => 0.45,
@@ -80,50 +80,56 @@ fn render_line_with_dots(handle: &ResizeHandleContext, cx: &App) -> AnyElement {
         ResizeHandleState::Pressed | ResizeHandleState::Dragging => 1.,
     };
     let dot_color = cx.theme().muted_foreground.opacity(dot_opacity);
-    let dot = || div().flex_none().size(DOT_SIZE).rounded_full().bg(dot_color);
+    let dot = || {
+        div()
+            .flex_none()
+            .size(DOT_SIZE)
+            .rounded_full()
+            .bg(dot_color)
+    };
     // Same straddle as the plain dots: pulled back by half the overhang.
     let overhang = (DOT_SIZE - px(1.)) * -0.5;
     match handle.axis() {
-        Axis::Horizontal => div()
-            .flex_none()
-            .flex()
-            .w(px(1.))
-            .h_full()
-            .bg(line_color)
-            .items_center()
-            .child(
-                v_flex()
-                    .flex_none()
-                    .gap(DOT_GAP)
-                    .ml(overhang)
-                    .children([dot(), dot(), dot()]),
-            )
-            .into_any_element(),
-        Axis::Vertical => div()
-            .flex_none()
-            .flex()
-            .h(px(1.))
-            .w_full()
-            .bg(line_color)
-            .items_start()
-            .justify_center()
-            .child(
-                h_flex()
-                    .flex_none()
-                    .gap(DOT_GAP)
-                    .mt(overhang)
-                    .children([dot(), dot(), dot()]),
-            )
-            .into_any_element(),
+        Axis::Horizontal => {
+            div()
+                .flex_none()
+                .flex()
+                .w(px(1.))
+                .h_full()
+                .bg(line_color)
+                .items_center()
+                .child(v_flex().flex_none().gap(DOT_GAP).ml(overhang).children([
+                    dot(),
+                    dot(),
+                    dot(),
+                ]))
+                .into_any_element()
+        }
+        Axis::Vertical => {
+            div()
+                .flex_none()
+                .flex()
+                .h(px(1.))
+                .w_full()
+                .bg(line_color)
+                .items_start()
+                .justify_center()
+                .child(h_flex().flex_none().gap(DOT_GAP).mt(overhang).children([
+                    dot(),
+                    dot(),
+                    dot(),
+                ]))
+                .into_any_element()
+        }
     }
 }
 
 fn render_line(handle: &ResizeHandleContext, cx: &App) -> AnyElement {
     let color = match handle.state() {
         ResizeHandleState::Idle => cx.theme().border,
-        ResizeHandleState::Hovered
-        | ResizeHandleState::Pressed
-        | ResizeHandleState::Dragging => cx.theme().muted_foreground.opacity(0.7),
+        ResizeHandleState::Hovered | ResizeHandleState::Pressed | ResizeHandleState::Dragging => {
+            cx.theme().muted_foreground.opacity(0.7)
+        }
     };
     match handle.axis() {
         Axis::Horizontal => div()

@@ -69,10 +69,7 @@ impl DialogCentering {
         if let Some(top) = state.frozen_top {
             return top;
         }
-        let height = state
-            .edges
-            .height()
-            .unwrap_or(ESTIMATED_DIALOG_HEIGHT);
+        let height = state.edges.height().unwrap_or(ESTIMATED_DIALOG_HEIGHT);
         // Whole pixels avoid half-pixel centers flipping by 1px across layouts.
         let top = ((viewport_h - height) / 2.).max(px(0.)).round();
         if state.edges.height().is_some() {

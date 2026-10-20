@@ -5,12 +5,12 @@ use std::time::Duration;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{TextSelection, actions::Cancel};
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Selectable as _, Sizable as _, StyledExt as _, WindowExt as _,
+    ActiveTheme as _, Icon, IndexPath, Selectable as _, Sizable as _, StyledExt as _,
+    WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex, h_resizable,
     input::{Escape, IndentInline, Input, InputEvent, InputState, OutdentInline, Search},
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
-    IndexPath,
     resizable_panel,
     scroll::{Scrollbar, ScrollbarMode},
     searchable_list::SearchableVec,
@@ -32,18 +32,22 @@ use crate::ui::result_grid::{ColumnFilter, ResultGrid, SaveCellEdit};
 use crate::ui::row_details::RowDetails;
 use crate::ui::saved_sql_panel::SavedSqlPanel;
 use crate::ui::{
-    card, copy_icon, dialog_title, key_icon, maximize_icon, minimize_icon, one_line, resize_grip,
-    selectable_flash_text, selectable_highlighted_text, selectable_text, thin_icon, unique_icon,
+    card, copy_icon, dialog_title, key_icon, maximize_icon, minimize_icon, one_line, plus_icon,
+    resize_grip, selectable_flash_text, selectable_highlighted_text, selectable_text, thin_icon,
+    unique_icon,
 };
-
-const PLUS_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>"#;
 
 /// Lucide Eye, stroke-width 1 — 「查看」菜单项.
 const EYE_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></svg>"#;
 
 actions!(
     result_panel,
-    [OpenResultFilters, ToggleTableFullscreen, ReloadResults, SelectAllRows]
+    [
+        OpenResultFilters,
+        ToggleTableFullscreen,
+        ReloadResults,
+        SelectAllRows
+    ]
 );
 
 /// Key context while the result table (or its filter boxes) can receive shortcuts.
@@ -573,7 +577,11 @@ impl ResultPanel {
         self.sql_copied_flash = false;
         // After a filter Enter, give the caret back to that filter box.
         let refocused = pending_filter_focus
-            .and_then(|ix| filter_inputs.as_ref().and_then(|inputs| inputs.get(ix).cloned()))
+            .and_then(|ix| {
+                filter_inputs
+                    .as_ref()
+                    .and_then(|inputs| inputs.get(ix).cloned())
+            })
             .map(|input| input.update(cx, |input, cx| input.focus(window, cx)))
             .is_some();
         if !refocused {
@@ -633,16 +641,12 @@ impl ResultPanel {
                                 let rows = rows.clone();
                                 move |_, _, cx| {
                                     _ = panel.update(cx, |this, cx| {
-                                        let source = this
-                                            .result_set
-                                            .as_ref()
-                                            .and_then(|s| s.source.clone());
+                                        let source =
+                                            this.result_set.as_ref().and_then(|s| s.source.clone());
                                         let columns = this
                                             .result_set
                                             .as_ref()
-                                            .map(|s| {
-                                                s.table.read(cx).delegate().columns().to_vec()
-                                            })
+                                            .map(|s| s.table.read(cx).delegate().columns().to_vec())
                                             .unwrap_or_default();
                                         cx.emit(ResultPanelEvent::DeleteRow(EditRowRequest {
                                             source,
@@ -991,14 +995,16 @@ impl ResultPanel {
                                                     .and_then(|s| s.source.clone());
                                                 let columns =
                                                     details_for_save.read(cx).columns().to_vec();
-                                                cx.emit(ResultPanelEvent::SaveRow(SaveRowRequest {
-                                                    source,
-                                                    columns,
-                                                    row: original_for_save.clone(),
-                                                    row_ix,
-                                                    changes,
-                                                    details: details_for_save.downgrade(),
-                                                }));
+                                                cx.emit(ResultPanelEvent::SaveRow(
+                                                    SaveRowRequest {
+                                                        source,
+                                                        columns,
+                                                        row: original_for_save.clone(),
+                                                        row_ix,
+                                                        changes,
+                                                        details: details_for_save.downgrade(),
+                                                    },
+                                                ));
                                             });
                                         }),
                                 ),
@@ -1979,7 +1985,7 @@ impl Render for ResultPanel {
                                         .ghost()
                                         .with_size(px(22.))
                                         .p_0()
-                                        .icon(thin_icon(PLUS_ICON, muted))
+                                        .icon(plus_icon(muted))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.open_new_row(window, cx)
                                         })),

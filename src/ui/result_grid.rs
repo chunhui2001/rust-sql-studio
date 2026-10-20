@@ -9,8 +9,8 @@ use gpui_kit::component::{
     menu::PopupMenu,
     searchable_list::SearchableVec,
     select::{Select, SelectState},
-    v_flex,
     table::{Column, ColumnSort, TableDelegate, TableState},
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -143,9 +143,11 @@ impl ResultGrid {
         if !self.auto_increment_metadata_loaded {
             return self.is_primary_key(data_ix);
         }
-        self.columns()
-            .get(data_ix)
-            .is_some_and(|name| self.auto_increment_columns.iter().any(|column| column == name))
+        self.columns().get(data_ix).is_some_and(|name| {
+            self.auto_increment_columns
+                .iter()
+                .any(|column| column == name)
+        })
     }
 
     /// Replace unique-constraint column names (from `table_meta`).
@@ -469,8 +471,7 @@ impl ResultGrid {
             .zip(filters.iter())
             .filter_map(|(name, filter)| {
                 let value = filter.input.read(cx).value().trim().to_string();
-                (!value.is_empty())
-                    .then(|| (name.clone(), filter.operator_value(cx), value))
+                (!value.is_empty()).then(|| (name.clone(), filter.operator_value(cx), value))
             })
             .collect()
     }
@@ -491,9 +492,12 @@ impl ResultGrid {
     pub fn filter_operators(
         &self,
     ) -> Option<Vec<Entity<SelectState<SearchableVec<SharedString>>>>> {
-        self.filters
-            .as_ref()
-            .map(|filters| filters.iter().map(|filter| filter.operator.clone()).collect())
+        self.filters.as_ref().map(|filters| {
+            filters
+                .iter()
+                .map(|filter| filter.operator.clone())
+                .collect()
+        })
     }
 
     /// Focuses the next (`forward`) or previous filter box; wraps at the ends.
@@ -552,8 +556,12 @@ impl ResultGrid {
             .cloned()
             .collect();
         match self.sort {
-            Some((col_ix, ColumnSort::Ascending)) => rows.sort_by(|a, b| a[col_ix].compare(&b[col_ix])),
-            Some((col_ix, ColumnSort::Descending)) => rows.sort_by(|a, b| b[col_ix].compare(&a[col_ix])),
+            Some((col_ix, ColumnSort::Ascending)) => {
+                rows.sort_by(|a, b| a[col_ix].compare(&b[col_ix]))
+            }
+            Some((col_ix, ColumnSort::Descending)) => {
+                rows.sort_by(|a, b| b[col_ix].compare(&a[col_ix]))
+            }
             _ => {}
         }
         self.result.rows = rows;
@@ -582,7 +590,9 @@ impl ResultGrid {
         for row in &self.result.rows {
             push_csv_row(
                 &mut out,
-                col_ixs.iter().map(|&i| csv_cell(row.get(i).unwrap_or(&CellValue::Null))),
+                col_ixs
+                    .iter()
+                    .map(|&i| csv_cell(row.get(i).unwrap_or(&CellValue::Null))),
             );
         }
         out
@@ -701,7 +711,11 @@ impl ResultGrid {
         });
     }
 
-    fn render_sort_icon(&self, col_ix: usize, cx: &mut Context<TableState<Self>>) -> impl IntoElement {
+    fn render_sort_icon(
+        &self,
+        col_ix: usize,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
         let (icon, active) = match self.column_sort(col_ix) {
             ColumnSort::Ascending => (IconName::SortAscending, true),
             ColumnSort::Descending => (IconName::SortDescending, true),
@@ -721,7 +735,11 @@ impl ResultGrid {
                 table.delegate_mut().toggle_sort(col_ix, window, cx);
                 cx.notify();
             }))
-            .child(Icon::new(icon).size_3().text_color(cx.theme().secondary_foreground))
+            .child(
+                Icon::new(icon)
+                    .size_3()
+                    .text_color(cx.theme().secondary_foreground),
+            )
     }
 
     fn is_numeric_column(&self, col_ix: usize) -> bool {
@@ -794,9 +812,7 @@ impl TableDelegate for ResultGrid {
                     .h(HEADER_NAME_BAND)
                     .items_center()
                     .gap_1()
-                    .when(is_pk, |this| {
-                        this.child(key_icon(muted))
-                    })
+                    .when(is_pk, |this| this.child(key_icon(muted)))
                     .when(is_unique, |this| {
                         this.child(unique_icon(muted).with_size(px(12.)))
                     })
@@ -810,70 +826,73 @@ impl TableDelegate for ResultGrid {
                     )
                     .child(self.render_sort_icon(col_ix, cx)),
             )
-            .when_some(self.filters.as_ref().and_then(|f| f.get(col_ix)), |this, filter| {
-                // The group owns the only border; its color never changes on focus.
-                let divider = cx.theme().input;
-                this.child(
-                    // Typing and clicking here must not sort or drag the column.
-                    div()
-                        .id(("column-filter", col_ix))
-                        .key_context(FILTER_CONTEXT)
-                        .pt(HEADER_NAME_BAND)
-                        .w_full()
-                        .min_w_0()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .min_w_0()
-                                .items_center()
-                                .border_1()
-                                .border_color(divider)
-                                .rounded_none()
-                                .bg(cx.theme().background)
-                                .child(
-                                    // Select's root is size_full; without a fixed-width
-                                    // box it eats the row and squeezes the input to 0.
-                                    div()
-                                        .w(px(20.))
-                                        .flex_none()
-                                        .bg(cx.theme().muted)
-                                        .text_color(cx.theme().foreground)
-                                        .child(
-                                            // Arrow only: the selected label inherits
-                                            // transparent text; the caret keeps its own color.
-                                            Select::new(&filter.operator)
-                                                .xsmall()
-                                                .appearance(false)
-                                                .text_color(cx.theme().transparent)
-                                                .px_0()
-                                                .left(px(-3.))
-                                                .icon(Icon::new(IconName::ChevronDown))
-                                                .menu_width(px(88.)),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .border_l_1()
-                                        .border_color(divider)
-                                        .child(
-                                            Input::new(&filter.input)
-                                                .xsmall()
-                                                .w_full()
-                                                .rounded_none()
-                                                .bordered(false)
-                                                .cleanable(true)
-                                                .font_family(
-                                                    cx.theme().mono_font_family.clone(),
-                                                ),
-                                        ),
-                                ),
-                        ),
-                )
-            })
+            .when_some(
+                self.filters.as_ref().and_then(|f| f.get(col_ix)),
+                |this, filter| {
+                    // The group owns the only border; its color never changes on focus.
+                    let divider = cx.theme().input;
+                    this.child(
+                        // Typing and clicking here must not sort or drag the column.
+                        div()
+                            .id(("column-filter", col_ix))
+                            .key_context(FILTER_CONTEXT)
+                            .pt(HEADER_NAME_BAND)
+                            .w_full()
+                            .min_w_0()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .items_center()
+                                    .border_1()
+                                    .border_color(divider)
+                                    .rounded_none()
+                                    .bg(cx.theme().background)
+                                    .child(
+                                        // Select's root is size_full; without a fixed-width
+                                        // box it eats the row and squeezes the input to 0.
+                                        div()
+                                            .w(px(20.))
+                                            .flex_none()
+                                            .bg(cx.theme().muted)
+                                            .text_color(cx.theme().foreground)
+                                            .child(
+                                                // Arrow only: the selected label inherits
+                                                // transparent text; the caret keeps its own color.
+                                                Select::new(&filter.operator)
+                                                    .xsmall()
+                                                    .appearance(false)
+                                                    .text_color(cx.theme().transparent)
+                                                    .px_0()
+                                                    .left(px(-3.))
+                                                    .icon(Icon::new(IconName::ChevronDown))
+                                                    .menu_width(px(88.)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .border_l_1()
+                                            .border_color(divider)
+                                            .child(
+                                                Input::new(&filter.input)
+                                                    .xsmall()
+                                                    .w_full()
+                                                    .rounded_none()
+                                                    .bordered(false)
+                                                    .cleanable(true)
+                                                    .font_family(
+                                                        cx.theme().mono_font_family.clone(),
+                                                    ),
+                                            ),
+                                    ),
+                            ),
+                    )
+                },
+            )
     }
 
     fn render_tr(
@@ -1059,7 +1078,9 @@ impl TableDelegate for ResultGrid {
                 .text_sm(),
             );
         if *value == CellValue::Null {
-            text.italic().text_color(cx.theme().muted_foreground).into_any_element()
+            text.italic()
+                .text_color(cx.theme().muted_foreground)
+                .into_any_element()
         } else {
             text.into_any_element()
         }
@@ -1084,7 +1105,6 @@ impl TableDelegate for ResultGrid {
     }
 }
 
-
 /// Solid triangle flush to the left edge of the row-number cell (does not affect layout width).
 fn row_select_marker(color: Hsla) -> impl IntoElement {
     // Points right; fill only so it reads as a solid marker.
@@ -1096,7 +1116,12 @@ fn row_select_marker(color: Hsla) -> impl IntoElement {
         .bottom_0()
         .flex()
         .items_center()
-        .child(Icon::default().data(TRI).text_color(color).with_size(px(6.)))
+        .child(
+            Icon::default()
+                .data(TRI)
+                .text_color(color)
+                .with_size(px(6.)),
+        )
 }
 
 /// Orders a cell against a typed filter value: numerically when both sides
@@ -1125,10 +1150,7 @@ fn cell_matches(cell: &CellValue, operator: FilterOperator, raw: &str) -> bool {
         return false;
     }
     match operator {
-        FilterOperator::Like => cell
-            .display()
-            .to_lowercase()
-            .contains(&raw.to_lowercase()),
+        FilterOperator::Like => cell.display().to_lowercase().contains(&raw.to_lowercase()),
         FilterOperator::Eq => compare_cell(cell, raw) == Ordering::Equal,
         FilterOperator::Gt => compare_cell(cell, raw) == Ordering::Greater,
         FilterOperator::Lt => compare_cell(cell, raw) == Ordering::Less,

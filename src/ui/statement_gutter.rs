@@ -44,7 +44,9 @@ impl SqlOutline {
     }
 
     fn line_of(&self, offset: usize) -> usize {
-        self.line_starts.partition_point(|&s| s <= offset).saturating_sub(1)
+        self.line_starts
+            .partition_point(|&s| s <= offset)
+            .saturating_sub(1)
     }
 
     /// Byte range of the statement under `offset`.
@@ -87,7 +89,12 @@ impl SqlOutline {
     /// First and last line of the block that runs from the gutter: the selected text
     /// (`selected`, at `selection`, trimmed) unless it is blank, otherwise the statement
     /// under `cursor`.
-    fn active_lines(&self, selection: Range<usize>, selected: &str, cursor: usize) -> Option<(usize, usize)> {
+    fn active_lines(
+        &self,
+        selection: Range<usize>,
+        selected: &str,
+        cursor: usize,
+    ) -> Option<(usize, usize)> {
         let trimmed = selected.trim_start();
         let range = if trimmed.trim_end().is_empty() {
             self.statement_range_at(cursor)?
@@ -95,7 +102,10 @@ impl SqlOutline {
             let start = selection.start + selected.len() - trimmed.len();
             start..start + trimmed.trim_end().len()
         };
-        Some((self.line_of(range.start), self.line_of(range.end.saturating_sub(1))))
+        Some((
+            self.line_of(range.start),
+            self.line_of(range.end.saturating_sub(1)),
+        ))
     }
 }
 
@@ -116,7 +126,14 @@ impl Gutter {
         let font = font(cx.theme().mono_font_family.clone());
         let font_size = cx.theme().mono_font_size;
         let digits = outline.line_count().to_string().len().max(MIN_DIGITS);
-        let number_width = shape(&"0".repeat(digits), &font, font_size, gpui_kit::black(), window).width;
+        let number_width = shape(
+            &"0".repeat(digits),
+            &font,
+            font_size,
+            gpui_kit::black(),
+            window,
+        )
+        .width;
         Self {
             width: RUN_COLUMN_WIDTH + NUMBER_PADDING_LEFT + number_width + NUMBER_PADDING_RIGHT,
             font_size,
@@ -186,7 +203,10 @@ impl Gutter {
                     theme::active_statement_background(),
                 ));
                 window.paint_quad(fill(
-                    Bounds::from_corners(point(bounds.right() - MARKER_WIDTH, y0), point(bounds.right(), y1)),
+                    Bounds::from_corners(
+                        point(bounds.right() - MARKER_WIDTH, y0),
+                        point(bounds.right(), y1),
+                    ),
                     theme::active_statement_marker(),
                 ));
             }
@@ -196,7 +216,13 @@ impl Gutter {
             }
             for line in first..=last {
                 let label = (line + 1).to_string();
-                let shaped = shape(&label, &self.font, self.font_size, theme::line_number(), window);
+                let shaped = shape(
+                    &label,
+                    &self.font,
+                    self.font_size,
+                    theme::line_number(),
+                    window,
+                );
                 let origin = point(number_right - shaped.width, row_y(line));
                 shaped
                     .paint(origin, line_height, TextAlign::Left, None, window, cx)
@@ -226,7 +252,10 @@ fn run_button_bounds(
     let line_height = state.line_height()?;
     let (start, _) = active_lines(state, outline)?;
     let top = state.input_bounds().origin.y + state.scroll_offset().y + line_height * start as f32;
-    let bounds = Bounds::new(point(gutter.left(), top), size(RUN_COLUMN_WIDTH, line_height));
+    let bounds = Bounds::new(
+        point(gutter.left(), top),
+        size(RUN_COLUMN_WIDTH, line_height),
+    );
     // Scrolled out of view: no button, so nothing invisible can be clicked.
     (bounds.bottom() > gutter.top() && bounds.top() < gutter.bottom()).then_some(bounds)
 }
@@ -298,18 +327,30 @@ mod tests {
         let text = "-- a\nSTART TRANSACTION;\n\nDELETE FROM t\n WHERE id = 1;\n\nCOMMIT;\n";
         let outline = SqlOutline::new(text);
         assert_eq!(outline.active_lines(0..0, "", 0), Some((0, 1)));
-        assert_eq!(outline.active_lines(0..0, "", text.find("WHERE").unwrap()), Some((3, 4)));
+        assert_eq!(
+            outline.active_lines(0..0, "", text.find("WHERE").unwrap()),
+            Some((3, 4))
+        );
 
         let selection = 0..text.len();
-        assert_eq!(outline.active_lines(selection.clone(), &text[selection], 0), Some((0, 6)));
+        assert_eq!(
+            outline.active_lines(selection.clone(), &text[selection], 0),
+            Some((0, 6))
+        );
 
         let start = text.find("START").unwrap() - 1;
         let end = text.find("COMMIT").unwrap();
-        assert_eq!(outline.active_lines(start..end, &text[start..end], end), Some((1, 4)));
+        assert_eq!(
+            outline.active_lines(start..end, &text[start..end], end),
+            Some((1, 4))
+        );
 
         let blank = text.find("\n\n").unwrap()..text.find("DELETE").unwrap();
         let caret = text.find("DELETE").unwrap();
-        assert_eq!(outline.active_lines(blank.clone(), &text[blank], caret), Some((3, 4)));
+        assert_eq!(
+            outline.active_lines(blank.clone(), &text[blank], caret),
+            Some((3, 4))
+        );
     }
 
     #[test]

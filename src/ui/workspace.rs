@@ -2,12 +2,13 @@ use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
+    ActiveTheme as _, Icon, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     combobox::{Combobox, ComboboxEvent, ComboboxState},
     h_flex, h_resizable, resizable_panel,
     searchable_list::SearchableVec,
     tab::{Tab, TabBar},
-    v_flex, v_resizable, ActiveTheme as _, Icon, Sizable as _, WindowExt as _,
+    v_flex, v_resizable,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -16,7 +17,7 @@ use crate::db;
 use crate::models::{CellValue, ConnectionConfig, QueryResult};
 use crate::sql::row_update::{delete_row_sql, insert_row_sql, update_row_sql};
 use crate::sql::source::single_table_source;
-use crate::sql::{executable_statements, Dialect};
+use crate::sql::{Dialect, executable_statements};
 use crate::store::{Store, WORKSPACE_PANEL_LAYOUT_SETTING};
 use crate::ui::connection_dialog::ConnectionForm;
 use crate::ui::ddl_panel::{DdlPanel, DdlPanelEvent};
@@ -1390,13 +1391,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
         then: impl FnOnce(
-                &mut Self,
-                ResultSource,
-                db::TableMeta,
-                EditRowRequest,
-                &mut Window,
-                &mut Context<Self>,
-            ) + 'static,
+            &mut Self,
+            ResultSource,
+            db::TableMeta,
+            EditRowRequest,
+            &mut Window,
+            &mut Context<Self>,
+        ) + 'static,
     ) {
         let Some(source) = request.source.clone() else {
             let msg =

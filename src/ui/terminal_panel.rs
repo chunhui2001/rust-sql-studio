@@ -40,14 +40,13 @@ pub struct TerminalPanel {
 
 impl TerminalPanel {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("输入命令…")
-        });
-        let subscription = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                this.run_line(window, cx);
-            }
-        });
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("输入命令…"));
+        let subscription =
+            cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.run_line(window, cx);
+                }
+            });
         Self {
             lines: Vec::new(),
             input,
@@ -288,7 +287,13 @@ impl Render for TerminalPanel {
             .py_1()
             .border_t_1()
             .border_color(border)
-            .child(div().font_family(mono.clone()).text_sm().text_color(muted).child(">"))
+            .child(
+                div()
+                    .font_family(mono.clone())
+                    .text_sm()
+                    .text_color(muted)
+                    .child(">"),
+            )
             .child(
                 div().flex_1().min_w_0().child(
                     Input::new(&self.input)
@@ -303,9 +308,11 @@ impl Render for TerminalPanel {
 
         card(cx)
             .key_context(KEY_CONTEXT)
-            .on_action(cx.listener(|this, _: &ToggleTerminalFullscreen, window, cx| {
-                this.toggle_fullscreen(window, cx);
-            }))
+            .on_action(
+                cx.listener(|this, _: &ToggleTerminalFullscreen, window, cx| {
+                    this.toggle_fullscreen(window, cx);
+                }),
+            )
             .child(header)
             .child(output)
             .child(prompt)

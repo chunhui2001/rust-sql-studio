@@ -13,8 +13,8 @@ use gpui_kit::*;
 use crate::models::ConnectionConfig;
 use crate::sql::Dialect;
 use crate::store::{HISTORY_LIMIT, HistoryRecord, Store};
-use crate::ui::{brand, dialog_title, one_line, selectable_text};
 use crate::ui::dialog_center::DialogCentering;
+use crate::ui::{brand, dialog_title, one_line, selectable_text};
 
 #[derive(Clone)]
 pub enum HistoryEvent {
@@ -46,7 +46,11 @@ struct Entry {
 
 impl Entry {
     fn key(&self) -> EntryKey {
-        (self.sql.clone(), self.connection.clone(), self.database.clone())
+        (
+            self.sql.clone(),
+            self.connection.clone(),
+            self.database.clone(),
+        )
     }
 
     fn update_from(&mut self, record: HistoryRecord) {
@@ -110,7 +114,9 @@ impl HistoryPanel {
                                     .filter(|entry| !keys.contains(&entry.key())),
                             );
                         }
-                        Err(error) => this.error = Some(format!("读取 SQL 历史失败：{error}").into()),
+                        Err(error) => {
+                            this.error = Some(format!("读取 SQL 历史失败：{error}").into())
+                        }
                     }
                     cx.notify();
                 });
@@ -159,7 +165,9 @@ impl HistoryPanel {
         let kind = config.kind;
         let saved = key.clone();
         let record = cx.background_spawn(async move {
-            store.record_history(&saved.0, &saved.1, kind, &saved.2).await
+            store
+                .record_history(&saved.0, &saved.1, kind, &saved.2)
+                .await
         });
         cx.spawn(async move |this, cx| {
             let result = record.await;
@@ -204,7 +212,11 @@ impl HistoryPanel {
         let remark = remark.trim().to_string();
         entry.remark = (!remark.is_empty()).then(|| remark.clone().into());
         if let (Some(store), Some(id)) = (self.store.clone(), entry.id) {
-            self.persist("保存备注", async move { store.set_history_remark(id, &remark).await }, cx);
+            self.persist(
+                "保存备注",
+                async move { store.set_history_remark(id, &remark).await },
+                cx,
+            );
         }
         cx.notify();
     }
@@ -215,7 +227,11 @@ impl HistoryPanel {
         };
         let entry = self.entries.remove(ix);
         if let (Some(store), Some(id)) = (self.store.clone(), entry.id) {
-            self.persist("删除历史记录", async move { store.delete_history(id).await }, cx);
+            self.persist(
+                "删除历史记录",
+                async move { store.delete_history(id).await },
+                cx,
+            );
         }
         cx.notify();
     }
@@ -319,8 +335,12 @@ fn target_label(connection: &str, database: &str) -> String {
 impl Render for HistoryPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (muted, hover, foreground, danger) =
-            (theme.muted_foreground, theme.list_hover, theme.foreground, theme.danger);
+        let (muted, hover, foreground, danger) = (
+            theme.muted_foreground,
+            theme.list_hover,
+            theme.foreground,
+            theme.danger,
+        );
         let mono = theme.mono_font_family.clone();
 
         let error = self.error.clone().map(|error| {
@@ -335,17 +355,13 @@ impl Render for HistoryPanel {
                 .flex_1()
                 .children(error)
                 .child(
-                    div()
-                        .p_3()
-                        .text_sm()
-                        .text_color(muted)
-                        .child(
-                            selectable_text(
-                                "history-empty",
-                                "执行过的 SQL 会显示在这里，双击可追加到编辑器，右键可复制或执行",
-                            )
-                                .text_sm(),
-                        ),
+                    div().p_3().text_sm().text_color(muted).child(
+                        selectable_text(
+                            "history-empty",
+                            "执行过的 SQL 会显示在这里，双击可追加到编辑器，右键可复制或执行",
+                        )
+                        .text_sm(),
+                    ),
                 )
                 .into_any_element();
         }
@@ -355,7 +371,11 @@ impl Render for HistoryPanel {
             let has_remark = entry.remark.is_some();
             let mut meta = target_label(&entry.connection, &entry.database);
             meta.push_str(" · ");
-            meta.push_str(if entry.executed_at.is_empty() { "刚刚" } else { &entry.executed_at });
+            meta.push_str(if entry.executed_at.is_empty() {
+                "刚刚"
+            } else {
+                &entry.executed_at
+            });
             if entry.run_count > 1 {
                 meta.push_str(&format!(" · 执行 {} 次", entry.run_count));
             }

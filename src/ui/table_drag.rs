@@ -13,7 +13,12 @@ pub struct DraggedTable {
 }
 
 impl DraggedTable {
-    pub fn preview(&self, _: Point<Pixels>, _: &mut Window, cx: &mut App) -> Entity<TableDragPreview> {
+    pub fn preview(
+        &self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Entity<TableDragPreview> {
         let table = self.table.clone();
         cx.new(|_| TableDragPreview { table })
     }
@@ -56,7 +61,11 @@ impl Render for TableDragPreview {
             .shadow_md()
             .text_sm()
             .text_color(theme.popover_foreground)
-            .child(Icon::new(IconName::Table).small().text_color(theme.muted_foreground))
+            .child(
+                Icon::new(IconName::Table)
+                    .small()
+                    .text_color(theme.muted_foreground),
+            )
             .child(self.table.clone())
     }
 }

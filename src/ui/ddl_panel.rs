@@ -63,17 +63,24 @@ impl DdlPanel {
         }
         self.target = Some(target);
         self.state = DdlState::Loading;
-        let ddl = cx.background_spawn(db::table_ddl(config, database.to_string(), table.to_string()));
+        let ddl = cx.background_spawn(db::table_ddl(
+            config,
+            database.to_string(),
+            table.to_string(),
+        ));
         self.task = Some(cx.spawn_in(window, async move |this, cx| {
             let ddl = ddl.await;
             _ = this.update_in(cx, |this, window, cx| {
                 this.task = None;
                 match ddl {
                     Ok(ddl) => {
-                        this.editor.update(cx, |editor, cx| editor.set_value(ddl, window, cx));
+                        this.editor
+                            .update(cx, |editor, cx| editor.set_value(ddl, window, cx));
                         this.state = DdlState::Ready;
                     }
-                    Err(error) => this.state = DdlState::Failed(format!("读取建表语句失败：{error}").into()),
+                    Err(error) => {
+                        this.state = DdlState::Failed(format!("读取建表语句失败：{error}").into())
+                    }
                 }
                 cx.notify();
             });
@@ -148,7 +155,12 @@ impl Render for DdlPanel {
                 .flex_1()
                 .min_h_0()
                 .pl_1()
-                .child(Editor::new(&self.editor).readonly(true).bordered(false).size_full())
+                .child(
+                    Editor::new(&self.editor)
+                        .readonly(true)
+                        .bordered(false)
+                        .size_full(),
+                )
                 .into_any_element(),
         };
 
