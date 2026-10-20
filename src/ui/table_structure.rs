@@ -18,12 +18,16 @@ use crate::db::{self, TableColumn, TableKeyRow};
 use crate::models::ConnectionConfig;
 use crate::ui::resize_grip;
 use crate::ui::result_panel::RELOAD_ICON;
-use crate::ui::{check_icon, fk_icon, index_icon, key_icon, plus_icon, thin_icon, unique_icon};
+use crate::ui::{
+    check_icon, delete_icon, fk_icon, index_icon, key_icon, plus_icon, star_icon, thin_icon,
+    unique_icon,
+};
 
 /// Header fill: one step darker than the interface's main gray.
 const BAND_BG: Hsla = hsla(0., 0., 0.92, 1.);
 
 struct EditableColumn {
+    is_new: bool,
     name: Entity<InputState>,
     data_type: SharedString,
     primary_key: bool,
@@ -45,6 +49,7 @@ struct EditableIndex {
 }
 
 struct KeyRow {
+    is_new: bool,
     source: TableKeyRow,
     editable: Option<EditableIndex>,
     primary_auto_increment: bool,
@@ -128,7 +133,8 @@ impl TableStructure {
             nullable: true,
             default_value: None,
         };
-        self.columns.push(self.editable_column(column, window, cx));
+        self.columns
+            .push(self.editable_column(column, true, window, cx));
         self.columns_scroll.scroll_to_bottom();
         cx.notify();
     }
@@ -165,6 +171,7 @@ impl TableStructure {
                 detail: algorithm.into(),
             },
             &columns,
+            true,
             window,
             cx,
         );
@@ -199,11 +206,11 @@ impl TableStructure {
                     Ok(columns) => {
                         this.keys = keys
                             .into_iter()
-                            .map(|key| this.key_row(key, &columns, window, cx))
+                            .map(|key| this.key_row(key, &columns, false, window, cx))
                             .collect();
                         this.columns = columns
                             .into_iter()
-                            .map(|column| this.editable_column(column, window, cx))
+                            .map(|column| this.editable_column(column, false, window, cx))
                             .collect();
                     }
                     Err(error) => {
@@ -220,6 +227,7 @@ impl TableStructure {
     fn editable_column(
         &self,
         column: TableColumn,
+        is_new: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> EditableColumn {
@@ -256,6 +264,7 @@ impl TableStructure {
         let comment_subscription = cx.subscribe(&comment, notify);
         let default_subscription = cx.subscribe(&default_value, notify);
         EditableColumn {
+            is_new,
             name,
             data_type: column.data_type.into(),
             primary_key: column.primary_key,
@@ -277,6 +286,7 @@ impl TableStructure {
         &self,
         source: TableKeyRow,
         table_columns: &[TableColumn],
+        is_new: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> KeyRow {
@@ -352,6 +362,7 @@ impl TableStructure {
             }
         });
         KeyRow {
+            is_new,
             source,
             editable,
             primary_auto_increment,
@@ -408,11 +419,6 @@ impl Render for TableStructure {
                 .pr_4()
                 .border_b_1()
                 .border_color(theme.border)
-                .bg(if ix % 2 == 1 {
-                    theme.muted
-                } else {
-                    theme.background
-                })
                 .text_sm()
                 .child({
                     let badge_color = theme.foreground;
@@ -501,6 +507,21 @@ impl Render for TableStructure {
                 )
                 .child(Input::new(&column.default_value).small().w(px(180.)))
                 .child(Input::new(&column.comment).small().flex_1().min_w_0())
+                .child(div().flex_1().min_w_0())
+                .child(
+                    Button::new(("delete-column", ix))
+                        .ghost()
+                        .with_size(px(24.))
+                        .p_0()
+                        .icon(delete_icon(muted))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if this.columns.get(ix).is_some_and(|column| column.is_new) {
+                                this.columns.remove(ix);
+                                this.refresh_index_columns(window, cx);
+                                cx.notify();
+                            }
+                        })),
+                )
         });
         let key_rows = self.keys.iter().enumerate().map(|(ix, key)| {
             let kind = key
@@ -515,11 +536,6 @@ impl Render for TableStructure {
                 .h(px(32.))
                 .border_b_1()
                 .border_color(theme.border)
-                .bg(if ix % 2 == 1 {
-                    theme.muted
-                } else {
-                    theme.background
-                })
                 .text_sm()
                 .child({
                     let badge_color = theme.foreground;
@@ -712,6 +728,20 @@ impl Render for TableStructure {
                 } else {
                     div().w(px(100.)).flex_none().into_any_element()
                 })
+                .child(div().flex_1().min_w_0())
+                .child(
+                    Button::new(("delete-index", ix))
+                        .ghost()
+                        .with_size(px(24.))
+                        .p_0()
+                        .icon(delete_icon(muted))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.keys.get(ix).is_some_and(|key| key.is_new) {
+                                this.keys.remove(ix);
+                                cx.notify();
+                            }
+                        })),
+                )
         });
         v_flex()
             .size_full()
@@ -720,13 +750,13 @@ impl Render for TableStructure {
             .bg(theme.background)
             .child(
                 h_flex()
-                    .h(px(40.))
-                    .px_2()
-                    .py_1p5()
-                    .gap_1()
+                    .h(px(32.))
+                    .px_3()
+                    .gap_2()
                     .border_b_1()
                     .border_color(theme.border)
                     .items_center()
+                    .child(star_icon(muted).with_size(px(16.)))
                     .child(div().text_base().child(format!("{} · 表结构", self.table)))
                     .child(div().flex_1())
                     .child(
@@ -791,7 +821,15 @@ impl Render for TableStructure {
                                             .child(div().w(px(220.)).pl_2().child("字段类型"))
                                             .child(div().w(px(72.)).pl_2().child("非空"))
                                             .child(div().w(px(180.)).pl_2().child("默认值"))
-                                            .child(div().flex_1().pl_2().child("字段注释说明")),
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .pl_2()
+                                                    .child("字段注释说明"),
+                                            )
+                                            .child(div().flex_1().min_w_0())
+                                            .child(div().w(px(24.)).flex_none()),
                                     )
                                     .child(
                                         v_flex()
@@ -818,12 +856,14 @@ impl Render for TableStructure {
                                                 .items_center()
                                                 .px_4()
                                                 .child(
-                                                    div()
-                                                        .text_sm()
-                                                        .child(format!(
+                                                    h_flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .child(star_icon(muted).with_size(px(16.)))
+                                                        .child(div().text_sm().child(format!(
                                                             "索引与约束 · {}",
                                                             self.keys.len()
-                                                        ))
+                                                        )))
                                                         .flex_1(),
                                                 )
                                                 .child(
@@ -904,7 +944,9 @@ impl Render for TableStructure {
                                                         .flex()
                                                         .items_center()
                                                         .pl_2(),
-                                                ),
+                                                )
+                                                .child(div().flex_1().min_w_0())
+                                                .child(div().w(px(24.)).flex_none()),
                                         )
                                         .child(
                                             v_flex()
