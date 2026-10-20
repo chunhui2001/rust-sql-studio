@@ -2445,6 +2445,9 @@ mod tests {
             primary_key: false,
             auto_increment: false,
             unique: false,
+            indexed: false,
+            nullable: true,
+            default_value: None,
         }
     }
 

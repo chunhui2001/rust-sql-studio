@@ -2,13 +2,12 @@ use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     combobox::{Combobox, ComboboxEvent, ComboboxState},
     h_flex, h_resizable, resizable_panel,
     searchable_list::SearchableVec,
     tab::{Tab, TabBar},
-    v_flex, v_resizable,
+    v_flex, v_resizable, ActiveTheme as _, Icon, Sizable as _, WindowExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -17,10 +16,11 @@ use crate::db;
 use crate::models::{CellValue, ConnectionConfig, QueryResult};
 use crate::sql::row_update::{delete_row_sql, insert_row_sql, update_row_sql};
 use crate::sql::source::single_table_source;
-use crate::sql::{Dialect, executable_statements};
+use crate::sql::{executable_statements, Dialect};
 use crate::store::{Store, WORKSPACE_PANEL_LAYOUT_SETTING};
 use crate::ui::connection_dialog::ConnectionForm;
 use crate::ui::ddl_panel::{DdlPanel, DdlPanelEvent};
+use crate::ui::dialog_center::DialogCentering;
 use crate::ui::history_panel::{HistoryEvent, HistoryPanel};
 use crate::ui::object_tree::{ObjectTree, ObjectTreeEvent, SelectedDatabase};
 use crate::ui::result_panel::{
@@ -32,10 +32,11 @@ use crate::ui::row_editor::{edited_cell, original_text};
 use crate::ui::saved_sql_panel::{SavedSqlEvent, SavedSqlPanel};
 use crate::ui::sql_editor::{RunScope, SqlEditor, SqlEditorEvent};
 use crate::ui::table_list::{TableList, TableListEvent};
-use crate::ui::table_structure::{TableStructure, TableStructureEvent};
+use crate::ui::table_structure::TableStructure;
 use crate::ui::terminal_panel::{TerminalPanel, TerminalPanelEvent};
-use crate::ui::dialog_center::DialogCentering;
-use crate::ui::{card, copy_icon, dialog_title, resize_grip, selectable_text};
+use crate::ui::{
+    card, copy_icon, dialog_title, maximize_icon, minimize_icon, resize_grip, selectable_text,
+};
 
 actions!(
     workspace,
@@ -43,9 +44,14 @@ actions!(
         ToggleDetailPanel,
         ToggleSidebar,
         ToggleTerminal,
+        ToggleMainFullscreen,
         CancelActiveDrag
     ]
 );
+
+/// Key context of the whole main (tabbed) card, so Shift+Esc toggles main
+/// fullscreen from anywhere inside it (tab bar, editor, structure, tables).
+pub const MAIN_AREA_CONTEXT: &str = "MainArea";
 
 const SIDEBAR_WIDTH: f32 = 280.;
 const RESULTS_HEIGHT: f32 = 220.;
@@ -92,9 +98,11 @@ pub struct Workspace {
     _quit: Subscription,
     /// Whether the terminal panel below results is shown.
     terminal_open: bool,
+    /// Whether the main (tabbed) area fills the whole workspace content region.
+    main_fullscreen: bool,
     /// Table lists opened beside the SQL editor, one tab per database.
     table_lists: Vec<(Entity<TableList>, Subscription)>,
-    table_structures: Vec<(Entity<TableStructure>, Subscription)>,
+    table_structures: Vec<Entity<TableStructure>>,
     /// Which tab fills the main area.
     main_tab: MainTab,
     active_connection: Option<String>,
@@ -189,8 +197,7 @@ impl Workspace {
                     }
                     TerminalPanelEvent::ToggleFullscreen => {
                         if this.terminal.read(cx).is_fullscreen() {
-                            this.editor
-                                .update(cx, |editor, cx| editor.exit_editor_fullscreen(cx));
+                            this.main_fullscreen = false;
                             this.results
                                 .update(cx, |results, cx| results.exit_table_fullscreen(cx));
                         }
@@ -266,8 +273,7 @@ impl Workspace {
                                 Some((this.sidebar_open, this.detail_open));
                             this.sidebar_open = false;
                             this.detail_open = false;
-                            this.editor
-                                .update(cx, |editor, cx| editor.exit_editor_fullscreen(cx));
+                            this.main_fullscreen = false;
                             this.terminal
                                 .update(cx, |term, cx| term.exit_fullscreen(cx));
                         } else if let Some((sidebar_open, detail_open)) =
@@ -426,6 +432,7 @@ impl Workspace {
                 }
             }),
             terminal_open: false,
+            main_fullscreen: false,
             table_lists: Vec::new(),
             table_structures: Vec::new(),
             main_tab: MainTab::Editor,
@@ -659,25 +666,45 @@ impl Workspace {
     }
 
     fn any_panel_fullscreen(&self, cx: &App) -> bool {
-        self.editor.read(cx).is_editor_fullscreen()
+        self.main_fullscreen
             || self.results.read(cx).is_table_fullscreen()
             || self.terminal.read(cx).is_fullscreen()
-            || self
-                .table_structures
-                .iter()
-                .any(|(panel, _)| panel.read(cx).is_fullscreen())
+    }
+
+    /// The single fullscreen switch for the whole main (tabbed) area.
+    fn toggle_main_fullscreen(&mut self, cx: &mut Context<Self>) {
+        self.main_fullscreen = !self.main_fullscreen;
+        if self.main_fullscreen {
+            self.results
+                .update(cx, |results, cx| results.exit_table_fullscreen(cx));
+            self.terminal
+                .update(cx, |term, cx| term.exit_fullscreen(cx));
+        }
+        cx.notify();
+    }
+
+    fn on_toggle_main_fullscreen(
+        &mut self,
+        _: &ToggleMainFullscreen,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_main_fullscreen(cx);
+    }
+
+    fn exit_main_fullscreen(&mut self, cx: &mut Context<Self>) {
+        if self.main_fullscreen {
+            self.main_fullscreen = false;
+            cx.notify();
+        }
     }
 
     fn exit_all_panel_fullscreen(&mut self, cx: &mut Context<Self>) {
-        self.editor
-            .update(cx, |editor, cx| editor.exit_editor_fullscreen(cx));
+        self.main_fullscreen = false;
         self.results
             .update(cx, |results, cx| results.exit_table_fullscreen(cx));
         self.terminal
             .update(cx, |term, cx| term.exit_fullscreen(cx));
-        for (panel, _) in &self.table_structures {
-            panel.update(cx, |panel, cx| panel.exit_fullscreen(cx));
-        }
     }
 
     /// Cancels an active drag and lets other Escape handlers run when none is active.
@@ -740,15 +767,8 @@ impl Workspace {
             self.terminal
                 .update(cx, |term, cx| term.exit_fullscreen(cx));
             self.terminal_open = false;
-        } else if self.editor.read(cx).is_editor_fullscreen()
-            || self.results.read(cx).is_table_fullscreen()
-            || self
-                .table_structures
-                .iter()
-                .any(|(panel, _)| panel.read(cx).is_fullscreen())
-        {
-            self.editor
-                .update(cx, |editor, cx| editor.exit_editor_fullscreen(cx));
+        } else if self.main_fullscreen || self.results.read(cx).is_table_fullscreen() {
+            self.main_fullscreen = false;
             self.results
                 .update(cx, |results, cx| results.exit_table_fullscreen(cx));
             self.terminal_open = true;
@@ -764,16 +784,8 @@ impl Workspace {
     }
 
     fn set_main_tab(&mut self, tab: MainTab, cx: &mut Context<Self>) {
-        if tab != MainTab::Editor {
-            self.editor
-                .update(cx, |editor, cx| editor.exit_editor_fullscreen(cx));
-        }
-        if let MainTab::Structure(ix) = self.main_tab
-            && self.main_tab != tab
-            && let Some((panel, _)) = self.table_structures.get(ix)
-        {
-            panel.update(cx, |panel, cx| panel.exit_fullscreen(cx));
-        }
+        // Main fullscreen belongs to the whole tabbed area, not the tab:
+        // switching tabs keeps it.
         self.main_tab = tab;
         cx.notify();
     }
@@ -796,7 +808,7 @@ impl Workspace {
                 ),
             );
         }
-        for (ix, (structure, _)) in self.table_structures.iter().enumerate() {
+        for (ix, structure) in self.table_structures.iter().enumerate() {
             let table = structure.read(cx).table().clone();
             tabs.push(
                 Tab::new().label(format!("结构 · {table}")).suffix(
@@ -817,27 +829,59 @@ impl Workspace {
             }
             MainTab::Structure(ix) if ix < self.table_structures.len() => (
                 self.table_lists.len() + ix + 1,
-                self.table_structures[ix].0.clone().into_any_element(),
+                self.table_structures[ix].clone().into_any_element(),
             ),
             _ => (0, self.editor.clone().into_any_element()),
         };
+        let muted = cx.theme().muted_foreground;
         card(cx)
+            .key_context(MAIN_AREA_CONTEXT)
             .child(
-                TabBar::new("main-tabs")
-                    .underline()
-                    .px_2()
-                    .selected_index(selected)
-                    .children(tabs)
-                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                        let tab = if *ix == 0 {
-                            MainTab::Editor
-                        } else if *ix <= this.table_lists.len() {
-                            MainTab::Tables(ix - 1)
-                        } else {
-                            MainTab::Structure(ix - this.table_lists.len() - 1)
-                        };
-                        this.set_main_tab(tab, cx);
-                    })),
+                h_flex()
+                    .items_center()
+                    .child(
+                        TabBar::new("main-tabs")
+                            .underline()
+                            .px_2()
+                            .flex_1()
+                            .min_w_0()
+                            .selected_index(selected)
+                            .children(tabs)
+                            .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                                let tab = if *ix == 0 {
+                                    MainTab::Editor
+                                } else if *ix <= this.table_lists.len() {
+                                    MainTab::Tables(ix - 1)
+                                } else {
+                                    MainTab::Structure(ix - this.table_lists.len() - 1)
+                                };
+                                this.set_main_tab(tab, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .self_stretch()
+                            .flex()
+                            .items_center()
+                            .pr_2()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                Button::new("main-fullscreen")
+                                    .ghost()
+                                    .with_size(px(22.))
+                                    .p_0()
+                                    .icon(if self.main_fullscreen {
+                                        minimize_icon(muted)
+                                    } else {
+                                        maximize_icon(muted)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_main_fullscreen(cx);
+                                    })),
+                            ),
+                    ),
             )
             .child(div().flex_1().min_h_0().child(content))
     }
@@ -861,30 +905,13 @@ impl Workspace {
         if let Some(ix) = self
             .table_structures
             .iter()
-            .position(|(panel, _)| panel.read(cx).matches(&config.name, &database, &table))
+            .position(|panel| panel.read(cx).matches(&config.name, &database, &table))
         {
             self.set_main_tab(MainTab::Structure(ix), cx);
             return;
         }
         let panel = cx.new(|cx| TableStructure::new(config, database, table, window, cx));
-        let subscription = cx.subscribe_in(
-            &panel,
-            window,
-            |this, panel, event: &TableStructureEvent, _, cx| {
-                if matches!(event, TableStructureEvent::ToggleFullscreen)
-                    && panel.read(cx).is_fullscreen()
-                {
-                    this.editor
-                        .update(cx, |editor, cx| editor.exit_editor_fullscreen(cx));
-                    this.results
-                        .update(cx, |results, cx| results.exit_table_fullscreen(cx));
-                    this.terminal
-                        .update(cx, |terminal, cx| terminal.exit_fullscreen(cx));
-                }
-                cx.notify();
-            },
-        );
-        self.table_structures.push((panel, subscription));
+        self.table_structures.push(panel);
         self.set_main_tab(MainTab::Structure(self.table_structures.len() - 1), cx);
     }
 
@@ -1170,23 +1197,6 @@ impl Workspace {
                 self.saved
                     .update(cx, |saved, cx| saved.open_save_dialog(sql, window, cx));
             }
-            SqlEditorEvent::ToggleFullscreen => {
-                if self.editor.read(cx).is_editor_fullscreen()
-                    || matches!(
-                        self.main_tab,
-                        MainTab::Structure(ix)
-                            if self.table_structures
-                                .get(ix)
-                                .is_some_and(|(panel, _)| panel.read(cx).is_fullscreen())
-                    )
-                {
-                    self.results
-                        .update(cx, |results, cx| results.exit_table_fullscreen(cx));
-                    self.terminal
-                        .update(cx, |term, cx| term.exit_fullscreen(cx));
-                }
-                cx.notify();
-            }
         }
     }
 
@@ -1365,8 +1375,7 @@ impl Workspace {
     }
 
     fn show_results_panel(&mut self, cx: &mut Context<Self>) {
-        self.editor
-            .update(cx, |editor, cx| editor.exit_editor_fullscreen(cx));
+        self.exit_main_fullscreen(cx);
     }
 
     /// Opens the row editor once the table's primary key is known.
@@ -1381,18 +1390,17 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
         then: impl FnOnce(
-            &mut Self,
-            ResultSource,
-            db::TableMeta,
-            EditRowRequest,
-            &mut Window,
-            &mut Context<Self>,
-        ) + 'static,
+                &mut Self,
+                ResultSource,
+                db::TableMeta,
+                EditRowRequest,
+                &mut Window,
+                &mut Context<Self>,
+            ) + 'static,
     ) {
         let Some(source) = request.source.clone() else {
-            let msg = format!(
-                "只能{verb}来自单张表的查询结果，例如双击表打开的数据或 SELECT … FROM 表"
-            );
+            let msg =
+                format!("只能{verb}来自单张表的查询结果，例如双击表打开的数据或 SELECT … FROM 表");
             return self.report_row_save_error(details.as_ref(), msg, cx);
         };
         self.set_status(format!("正在读取 {} 的主键…", source.table), cx);
@@ -1596,11 +1604,9 @@ impl Workspace {
                                 this.set_status(format!("已更新 {table} 的 1 行"), cx);
                                 window.close_dialog(cx);
                             }
-                            Err(error) => this.report_row_save_error(
-                                Some(&details),
-                                format!("{error}"),
-                                cx,
-                            ),
+                            Err(error) => {
+                                this.report_row_save_error(Some(&details), format!("{error}"), cx)
+                            }
                         });
                     }));
             },
@@ -1636,23 +1642,21 @@ impl Workspace {
                 }
                 let statements: Vec<String> = keys
                     .iter()
-                    .map(|key| delete_row_sql(source.config.kind, &source.database, &source.table, key))
+                    .map(|key| {
+                        delete_row_sql(source.config.kind, &source.database, &source.table, key)
+                    })
                     .collect();
                 let sql = statements.join("\n");
                 let n = request.rows.len();
-                this.set_status(
-                    format!(
-                        "确认删除 {} 的 {} 行",
-                        source.table,
-                        n
-                    ),
-                    cx,
-                );
+                this.set_status(format!("确认删除 {} 的 {} 行", source.table, n), cx);
                 let workspace = cx.entity().downgrade();
                 let message = if n == 1 {
                     format!("确定从 {} 中删除这一行吗？此操作不可撤销。", source.table)
                 } else {
-                    format!("确定从 {} 中删除 {} 行吗？此操作不可撤销。", source.table, n)
+                    format!(
+                        "确定从 {} 中删除 {} 行吗？此操作不可撤销。",
+                        source.table, n
+                    )
                 };
                 let centering = DialogCentering::default();
                 window.open_dialog(cx, move |dialog, window, cx| {
@@ -1707,12 +1711,7 @@ impl Workspace {
                                         );
                                         _ = workspace.update(cx, |this, cx| {
                                             this.run_row_delete(
-                                                source,
-                                                statements,
-                                                sql,
-                                                rows,
-                                                window,
-                                                cx,
+                                                source, statements, sql, rows, window, cx,
                                             )
                                         });
                                     },
@@ -1953,97 +1952,97 @@ impl Render for Workspace {
             .size_full()
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::toggle_detail_panel))
+            .on_action(cx.listener(Self::on_toggle_main_fullscreen))
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::toggle_terminal))
             .on_action(cx.listener(Self::cancel_active_drag))
             .bg(theme.muted)
             .text_color(theme.foreground)
             .child(self.render_header(cx))
-            .child(div().flex_1().min_h_0().px_4().pb_2().child(
-                if self.editor.read(cx).is_editor_fullscreen()
-                    || matches!(
-                        self.main_tab,
-                        MainTab::Structure(ix)
-                            if self.table_structures
-                                .get(ix)
-                                .is_some_and(|(panel, _)| panel.read(cx).is_fullscreen())
-                    )
-                {
-                    div()
-                        .size_full()
-                        .min_h_0()
-                        .child(self.render_main(cx))
-                        .into_any_element()
-                } else if self.terminal.read(cx).is_fullscreen() {
-                    div()
-                        .size_full()
-                        .min_h_0()
-                        .child(self.terminal.clone())
-                        .into_any_element()
-                } else {
-                    h_resizable("workspace-columns")
-                        .with_handle_appearance(resize_grip::three_dots())
-                        .when(self.sidebar_open, |this| {
-                            this.child(
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .px_4()
+                    .pb_2()
+                    .child(if self.main_fullscreen {
+                        div()
+                            .size_full()
+                            .min_h_0()
+                            .child(self.render_main(cx))
+                            .into_any_element()
+                    } else if self.terminal.read(cx).is_fullscreen() {
+                        div()
+                            .size_full()
+                            .min_h_0()
+                            .child(self.terminal.clone())
+                            .into_any_element()
+                    } else {
+                        h_resizable("workspace-columns")
+                            .with_handle_appearance(resize_grip::three_dots())
+                            .when(self.sidebar_open, |this| {
+                                this.child(
+                                    resizable_panel()
+                                        .size(px(SIDEBAR_WIDTH))
+                                        .size_range(px(180.)..px(520.))
+                                        .pr(PANEL_GAP)
+                                        .child(self.object_tree.clone()),
+                                )
+                            })
+                            .child(
                                 resizable_panel()
-                                    .size(px(SIDEBAR_WIDTH))
-                                    .size_range(px(180.)..px(520.))
-                                    .pr(PANEL_GAP)
-                                    .child(self.object_tree.clone()),
-                            )
-                        })
-                        .child(
-                            resizable_panel()
-                                .size_range(px(360.)..Pixels::MAX)
-                                .when(self.sidebar_open, |this| this.pl(PANEL_GAP))
-                                .when(self.detail_open, |this| this.pr(PANEL_GAP))
-                                .child(if self.results.read(cx).is_table_fullscreen() {
-                                    div()
-                                        .size_full()
-                                        .min_h_0()
-                                        .child(self.results.clone())
-                                        .into_any_element()
-                                } else {
-                                    v_resizable("workspace-main")
-                                        .with_handle_appearance(resize_grip::three_dots())
-                                        .child(
-                                            resizable_panel()
-                                                .size_range(px(160.)..Pixels::MAX)
-                                                .pb(PANEL_GAP)
-                                                .child(self.render_main(cx)),
-                                        )
-                                        .child(
-                                            resizable_panel()
-                                                .size(px(RESULTS_HEIGHT))
-                                                .size_range(px(100.)..Pixels::MAX)
-                                                .pt(PANEL_GAP)
-                                                .when(self.terminal_open, |this| this.pb(PANEL_GAP))
-                                                .child(self.results.clone()),
-                                        )
-                                        .when(self.terminal_open, |this| {
-                                            this.child(
+                                    .size_range(px(360.)..Pixels::MAX)
+                                    .when(self.sidebar_open, |this| this.pl(PANEL_GAP))
+                                    .when(self.detail_open, |this| this.pr(PANEL_GAP))
+                                    .child(if self.results.read(cx).is_table_fullscreen() {
+                                        div()
+                                            .size_full()
+                                            .min_h_0()
+                                            .child(self.results.clone())
+                                            .into_any_element()
+                                    } else {
+                                        v_resizable("workspace-main")
+                                            .with_handle_appearance(resize_grip::three_dots())
+                                            .child(
                                                 resizable_panel()
-                                                    .size(px(TERMINAL_HEIGHT))
-                                                    .size_range(px(80.)..Pixels::MAX)
-                                                    .pt(PANEL_GAP)
-                                                    .child(self.terminal.clone()),
+                                                    .size_range(px(160.)..Pixels::MAX)
+                                                    .pb(PANEL_GAP)
+                                                    .child(self.render_main(cx)),
                                             )
-                                        })
-                                        .into_any_element()
-                                }),
-                        )
-                        .when(self.detail_open, |this| {
-                            this.child(
-                                resizable_panel()
-                                    .size(px(DDL_WIDTH))
-                                    .size_range(px(220.)..px(800.))
-                                    .pl(PANEL_GAP)
-                                    .child(self.ddl.clone()),
+                                            .child(
+                                                resizable_panel()
+                                                    .size(px(RESULTS_HEIGHT))
+                                                    .size_range(px(100.)..Pixels::MAX)
+                                                    .pt(PANEL_GAP)
+                                                    .when(self.terminal_open, |this| {
+                                                        this.pb(PANEL_GAP)
+                                                    })
+                                                    .child(self.results.clone()),
+                                            )
+                                            .when(self.terminal_open, |this| {
+                                                this.child(
+                                                    resizable_panel()
+                                                        .size(px(TERMINAL_HEIGHT))
+                                                        .size_range(px(80.)..Pixels::MAX)
+                                                        .pt(PANEL_GAP)
+                                                        .child(self.terminal.clone()),
+                                                )
+                                            })
+                                            .into_any_element()
+                                    }),
                             )
-                        })
-                        .into_any_element()
-                },
-            ))
+                            .when(self.detail_open, |this| {
+                                this.child(
+                                    resizable_panel()
+                                        .size(px(DDL_WIDTH))
+                                        .size_range(px(220.)..px(800.))
+                                        .pl(PANEL_GAP)
+                                        .child(self.ddl.clone()),
+                                )
+                            })
+                            .into_any_element()
+                    }),
+            )
             .child(self.render_status_bar(cx))
     }
 }

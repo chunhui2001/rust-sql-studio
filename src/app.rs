@@ -1,21 +1,22 @@
-use gpui_kit::*;
+use gpui_kit::component::input::{IndentInline, OutdentInline};
 use gpui_kit::component::Theme;
+use gpui_kit::*;
 
 use crate::ui::object_tree::{
     CopySelectedColumns, ExtendColumnSelectionDown, ExtendColumnSelectionUp, SelectAllColumns,
     TREE_KEY_CONTEXT,
 };
-use crate::ui::result_grid::{CELL_EDIT_CONTEXT, SaveCellEdit};
+use crate::ui::result_grid::{SaveCellEdit, CELL_EDIT_CONTEXT, FILTER_CONTEXT};
 use crate::ui::result_panel::{
-    OpenResultFilters, RESULT_TABLE_CONTEXT, ReloadResults, SelectAllRows, ToggleTableFullscreen,
+    OpenResultFilters, ReloadResults, SelectAllRows, ToggleTableFullscreen, RESULT_TABLE_CONTEXT,
 };
 use crate::ui::sql_editor::{
-    KEY_CONTEXT as SQL_EDITOR_CONTEXT, RunStatement, SaveSql, ToggleComment,
-    ToggleEditorFullscreen,
+    RunStatement, SaveSql, ToggleComment, KEY_CONTEXT as SQL_EDITOR_CONTEXT,
 };
-use crate::ui::terminal_panel::{KEY_CONTEXT as TERMINAL_CONTEXT, ToggleTerminalFullscreen};
+use crate::ui::terminal_panel::{ToggleTerminalFullscreen, KEY_CONTEXT as TERMINAL_CONTEXT};
 use crate::ui::workspace::{
-    CancelActiveDrag, ToggleDetailPanel, ToggleSidebar, ToggleTerminal,
+    CancelActiveDrag, ToggleDetailPanel, ToggleMainFullscreen, ToggleSidebar, ToggleTerminal,
+    MAIN_AREA_CONTEXT,
 };
 
 actions!(rust_sql_studio, [About, Quit, ToggleFullScreen, Minimize]);
@@ -57,7 +58,11 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("secondary-/", ToggleComment, Some(SQL_EDITOR_CONTEXT)),
         KeyBinding::new("secondary-s", SaveSql, Some(SQL_EDITOR_CONTEXT)),
         KeyBinding::new("secondary-i", RunStatement, Some(SQL_EDITOR_CONTEXT)),
-        KeyBinding::new("shift-escape", ToggleEditorFullscreen, Some(SQL_EDITOR_CONTEXT)),
+        KeyBinding::new(
+            "shift-escape",
+            ToggleMainFullscreen,
+            Some(MAIN_AREA_CONTEXT),
+        ),
         KeyBinding::new("secondary-s", SaveCellEdit, Some(CELL_EDIT_CONTEXT)),
         KeyBinding::new("secondary-s", SaveCellEdit, Some(RESULT_TABLE_CONTEXT)),
         KeyBinding::new("secondary-f", OpenResultFilters, Some(RESULT_TABLE_CONTEXT)),
@@ -65,12 +70,28 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("secondary-a", SelectAllRows, Some(RESULT_TABLE_CONTEXT)),
         // Deeper than bare ResultTable; beats TextView cell SelectAll after clicking a cell.
         KeyBinding::new("secondary-a", SelectAllRows, Some("ResultTable > TextView")),
-        KeyBinding::new("shift-escape", ToggleTableFullscreen, Some(RESULT_TABLE_CONTEXT)),
-        KeyBinding::new("shift-escape", ToggleTerminalFullscreen, Some(TERMINAL_CONTEXT)),
+        // Deeper than DataTable's `Table` context (tab = SelectNextColumn), so Tab
+        // cycles header filter inputs even when the operator dropdown has focus.
+        KeyBinding::new("tab", IndentInline, Some(FILTER_CONTEXT)),
+        KeyBinding::new("shift-tab", OutdentInline, Some(FILTER_CONTEXT)),
+        KeyBinding::new(
+            "shift-escape",
+            ToggleTableFullscreen,
+            Some(RESULT_TABLE_CONTEXT),
+        ),
+        KeyBinding::new(
+            "shift-escape",
+            ToggleTerminalFullscreen,
+            Some(TERMINAL_CONTEXT),
+        ),
         KeyBinding::new("secondary-c", CopySelectedColumns, Some(TREE_KEY_CONTEXT)),
         KeyBinding::new("secondary-a", SelectAllColumns, Some(TREE_KEY_CONTEXT)),
         KeyBinding::new("shift-up", ExtendColumnSelectionUp, Some(TREE_KEY_CONTEXT)),
-        KeyBinding::new("shift-down", ExtendColumnSelectionDown, Some(TREE_KEY_CONTEXT)),
+        KeyBinding::new(
+            "shift-down",
+            ExtendColumnSelectionDown,
+            Some(TREE_KEY_CONTEXT),
+        ),
         KeyBinding::new("secondary-r", ToggleDetailPanel, None),
         KeyBinding::new("secondary-b", ToggleSidebar, None),
         KeyBinding::new("secondary-j", ToggleTerminal, None),

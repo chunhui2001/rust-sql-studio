@@ -53,16 +53,27 @@ pub async fn test_connection(config: ConnectionConfig) -> Result<ConnectionInfo,
 
 /// Connects and loads databases with their tables.
 ///
-/// Without a selection MySQL lists every accessible database and PostgreSQL the
-/// server default. PostgreSQL only sees the database it is connected to, so each
-/// selected database gets its own connection. SQLite has a single `main`.
+/// Without a selection MySQL and PostgreSQL list every accessible database.
+/// PostgreSQL only sees the database it is connected to, so each database
+/// gets its own connection. SQLite has a single `main`.
 pub async fn load_schema(config: ConnectionConfig) -> Result<Vec<DatabaseSchema>, String> {
     with_timeout(async {
         let selected = config.selected_databases();
-        if config.kind == Dialect::PostgreSql && !selected.is_empty() {
-            let mut schema = Vec::with_capacity(selected.len());
-            for db in selected {
-                let mut conn = Conn::open(&config, Some(db)).await?;
+        if config.kind == Dialect::PostgreSql {
+            // PostgreSQL only sees the database it is connected to, so load
+            // each database on its own connection: the selected ones, or
+            // every accessible database when nothing is selected.
+            let targets = if selected.is_empty() {
+                let mut conn = Conn::open(&config, None).await?;
+                let all = conn.databases().await?;
+                conn.close().await?;
+                all
+            } else {
+                selected.iter().map(|db| db.to_string()).collect()
+            };
+            let mut schema = Vec::with_capacity(targets.len());
+            for db in targets {
+                let mut conn = Conn::open(&config, Some(&db)).await?;
                 schema.extend(conn.schema(&[]).await?);
                 conn.close().await?;
             }
@@ -121,6 +132,12 @@ pub struct TableColumn {
     pub auto_increment: bool,
     /// In a UNIQUE constraint/index and not also a primary key.
     pub unique: bool,
+    /// In a plain (non-unique, non-primary-key) index.
+    pub indexed: bool,
+    /// Whether the column accepts NULL values.
+    pub nullable: bool,
+    /// Declared default expression/literal, if any.
+    pub default_value: Option<String>,
 }
 
 pub async fn table_meta(
@@ -177,12 +194,44 @@ pub async fn table_columns(
         let mut columns = conn.columns(&database, &table).await?;
         let primary_key = conn.primary_key(&database, &table).await?;
         let unique_columns = conn.unique_columns(&database, &table).await.unwrap_or_default();
+        let indexed_columns = conn.indexed_columns(&database, &table).await.unwrap_or_default();
         for col in &mut columns {
             col.primary_key = primary_key.iter().any(|pk| pk == &col.name);
             col.unique = !col.primary_key && unique_columns.iter().any(|u| u == &col.name);
+            col.indexed = !col.primary_key && !col.unique && indexed_columns.iter().any(|i| i == &col.name);
         }
         conn.close().await?;
         Ok(columns)
+    })
+    .await
+}
+
+/// One row of the structure panel's "indexes & constraints" table: an index, a
+/// foreign key, or a check constraint. Primary-key / unique constraints are
+/// represented by their backing index rows to avoid duplicates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableKeyRow {
+    pub name: String,
+    /// 主键索引 | 唯一索引 | 索引 | 外键 | 检查
+    pub kind: String,
+    /// Involved columns, comma-joined in index order.
+    pub columns: String,
+    /// Index method (BTREE…), FK target (`→ table.column`), or check clause.
+    pub detail: String,
+}
+
+/// Indexes and (foreign-key / check) constraints of `table`, indexes first.
+pub async fn table_keys(
+    config: ConnectionConfig,
+    database: String,
+    table: String,
+) -> Result<Vec<TableKeyRow>, String> {
+    let connect_to = Some(database.as_str()).filter(|_| config.kind != Dialect::Sqlite);
+    with_timeout(async {
+        let mut conn = Conn::open(&config, connect_to).await?;
+        let rows = conn.table_keys(&database, &table).await?;
+        conn.close().await?;
+        Ok(rows)
     })
     .await
 }
@@ -296,9 +345,10 @@ impl Conn {
                     .port(*port)
                     .username(user)
                     .password(password);
-                if let Some(db) = database {
-                    options = options.database(db);
-                }
+                // No database selected: sqlx would default to a database named
+                // after the user, which usually does not exist; use the
+                // maintenance database instead.
+                options = options.database(database.unwrap_or("postgres"));
                 Ok(Self::Postgres(PgConnection::connect_with(&options).await?))
             }
             (ConnectionTarget::File { path }, Dialect::Sqlite) => {
@@ -410,11 +460,12 @@ impl Conn {
         database: &str,
         table: &str,
     ) -> Result<Vec<TableColumn>, sqlx::Error> {
-        let rows: Vec<(String, String, bool, String)> = match self {
+        let rows: Vec<(String, String, bool, String, bool, Option<String>)> = match self {
             Self::MySql(conn) => {
                 sqlx::query_as(
                     "SELECT CAST(column_name AS CHAR), CAST(column_type AS CHAR), \
-                            extra LIKE '%auto_increment%', CAST(column_comment AS CHAR) \
+                            extra LIKE '%auto_increment%', CAST(column_comment AS CHAR), \
+                            is_nullable = 'YES', CAST(column_default AS CHAR) \
                      FROM information_schema.columns \
                      WHERE table_schema = ? AND table_name = ? ORDER BY ordinal_position",
                 )
@@ -429,7 +480,8 @@ impl Conn {
                     "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod), \
                             (a.attidentity <> '' OR \
                              COALESCE(pg_get_expr(d.adbin, d.adrelid), '') LIKE 'nextval(%'), \
-                            COALESCE(col_description(c.oid, a.attnum), '') \
+                            COALESCE(col_description(c.oid, a.attnum), ''), \
+                            NOT a.attnotnull, pg_get_expr(d.adbin, d.adrelid) \
                      FROM pg_attribute a \
                      LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
                      JOIN pg_class c ON c.oid = a.attrelid \
@@ -450,7 +502,7 @@ impl Conn {
                              AND (SELECT count(*) FROM pragma_table_info(?) WHERE pk > 0) = 1 \
                              AND NOT EXISTS (SELECT 1 FROM sqlite_schema \
                                              WHERE name = ? AND upper(sql) LIKE '%WITHOUT ROWID%')), \
-                            '' \
+                            '', \"notnull\" = 0, CAST(dflt_value AS TEXT) \
                      FROM pragma_table_info(?) ORDER BY cid",
                 )
                     .bind(table)
@@ -462,13 +514,16 @@ impl Conn {
         };
         Ok(rows
             .into_iter()
-            .map(|(name, data_type, auto_increment, comment)| TableColumn {
+            .map(|(name, data_type, auto_increment, comment, nullable, default_value)| TableColumn {
                 name,
                 data_type: data_type.to_ascii_lowercase(),
                 comment,
                 primary_key: false,
                 auto_increment,
                 unique: false,
+                indexed: false,
+                nullable,
+                default_value,
             })
             .collect())
     }
@@ -606,6 +661,323 @@ impl Conn {
                 Ok(columns)
             }
         }
+    }
+
+    /// Column names that participate in a plain (non-unique, non-primary-key) index (deduped).
+    async fn indexed_columns(
+        &mut self,
+        database: &str,
+        table: &str,
+    ) -> Result<Vec<String>, sqlx::Error> {
+        match self {
+            Self::MySql(conn) => {
+                let mut cols: Vec<String> = sqlx::query_scalar(
+                    "SELECT DISTINCT CAST(column_name AS CHAR) \
+                     FROM information_schema.statistics \
+                     WHERE non_unique = 1 \
+                       AND table_schema = ? AND table_name = ?",
+                )
+                .bind(database)
+                .bind(table)
+                .fetch_all(conn)
+                .await?;
+                cols.sort();
+                Ok(cols)
+            }
+            Self::Postgres(conn) => {
+                let (schema, table) = templates::split_pg_table(table);
+                sqlx::query_scalar(
+                    "SELECT DISTINCT a.attname::text \
+                     FROM pg_index i \
+                     JOIN pg_class t ON t.oid = i.indrelid \
+                     JOIN pg_namespace n ON n.oid = t.relnamespace \
+                     JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(i.indkey) \
+                     WHERE n.nspname = $1 AND t.relname = $2 \
+                       AND NOT i.indisunique AND NOT i.indisprimary",
+                )
+                .bind(schema)
+                .bind(table)
+                .fetch_all(conn)
+                .await
+            }
+            Self::Sqlite(conn) => {
+                let indexes: Vec<(String, i64)> = sqlx::query_as(
+                    "SELECT name, \"unique\" FROM pragma_index_list(?) WHERE origin <> 'pk'",
+                )
+                .bind(table)
+                .fetch_all(&mut *conn)
+                .await?;
+                let mut columns = Vec::new();
+                for (name, unique) in indexes {
+                    if unique == 1 {
+                        continue;
+                    }
+                    let cols: Vec<String> = sqlx::query_scalar(
+                        "SELECT name FROM pragma_index_info(?) ORDER BY seqno",
+                    )
+                    .bind(&name)
+                    .fetch_all(&mut *conn)
+                    .await?;
+                    for col in cols {
+                        if !columns.contains(&col) {
+                            columns.push(col);
+                        }
+                    }
+                }
+                Ok(columns)
+            }
+        }
+    }
+
+    /// Index rows first (primary / unique / plain), then foreign keys and check
+    /// constraints, for the structure panel's second table.
+    async fn table_keys(
+        &mut self,
+        database: &str,
+        table: &str,
+    ) -> Result<Vec<TableKeyRow>, sqlx::Error> {
+        let mut rows: Vec<TableKeyRow> = Vec::new();
+        match self {
+            Self::MySql(conn) => {
+                let indexes: Vec<(String, bool, String, Option<String>)> = sqlx::query_as(
+                    "SELECT CAST(index_name AS CHAR), non_unique = 0, CAST(index_type AS CHAR), \
+                            GROUP_CONCAT(CAST(column_name AS CHAR) ORDER BY seq_in_index SEPARATOR ', ') \
+                     FROM information_schema.statistics \
+                     WHERE table_schema = ? AND table_name = ? \
+                     GROUP BY index_name, non_unique, index_type \
+                     ORDER BY index_name <> 'PRIMARY', index_name",
+                )
+                .bind(database)
+                .bind(table)
+                .fetch_all(&mut *conn)
+                .await?;
+                for (name, unique, index_type, columns) in indexes {
+                    let kind = if name == "PRIMARY" {
+                        "主键索引"
+                    } else if unique {
+                        "唯一索引"
+                    } else {
+                        "索引"
+                    };
+                    rows.push(TableKeyRow {
+                        name,
+                        kind: kind.into(),
+                        columns: columns.unwrap_or_default(),
+                        detail: index_type,
+                    });
+                }
+                let fks: Vec<(String, Option<String>, String, Option<String>)> = sqlx::query_as(
+                    "SELECT CAST(constraint_name AS CHAR), \
+                            GROUP_CONCAT(CAST(column_name AS CHAR) ORDER BY ordinal_position SEPARATOR ', '), \
+                            CAST(referenced_table_name AS CHAR), \
+                            GROUP_CONCAT(CAST(referenced_column_name AS CHAR) ORDER BY ordinal_position SEPARATOR ', ') \
+                     FROM information_schema.key_column_usage \
+                     WHERE table_schema = ? AND table_name = ? AND referenced_table_name IS NOT NULL \
+                     GROUP BY constraint_name, referenced_table_name \
+                     ORDER BY constraint_name",
+                )
+                .bind(database)
+                .bind(table)
+                .fetch_all(&mut *conn)
+                .await?;
+                for (name, columns, ref_table, ref_columns) in fks {
+                    rows.push(TableKeyRow {
+                        name,
+                        kind: "外键".into(),
+                        columns: columns.unwrap_or_default(),
+                        detail: format!("→ {}({})", ref_table, ref_columns.unwrap_or_default()),
+                    });
+                }
+                let checks: Vec<(String, String)> = sqlx::query_as(
+                    "SELECT CAST(cc.constraint_name AS CHAR), CAST(cc.check_clause AS CHAR) \
+                     FROM information_schema.check_constraints cc \
+                     JOIN information_schema.table_constraints tc \
+                       ON tc.constraint_schema = cc.constraint_schema \
+                      AND tc.constraint_name = cc.constraint_name \
+                     WHERE tc.table_schema = ? AND tc.table_name = ? \
+                       AND tc.constraint_type = 'CHECK' \
+                     ORDER BY cc.constraint_name",
+                )
+                .bind(database)
+                .bind(table)
+                .fetch_all(&mut *conn)
+                .await?;
+                for (name, clause) in checks {
+                    rows.push(TableKeyRow {
+                        name,
+                        kind: "检查".into(),
+                        columns: String::new(),
+                        detail: clause,
+                    });
+                }
+            }
+            Self::Postgres(conn) => {
+                let (schema, table) = templates::split_pg_table(table);
+                let indexes: Vec<(String, bool, bool, String, Option<String>)> = sqlx::query_as(
+                    "SELECT idx.relname::text, i.indisunique, i.indisprimary, am.amname::text, \
+                            (SELECT string_agg(a.attname::text, ', ' ORDER BY k.ord) \
+                             FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) \
+                             JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum) \
+                     FROM pg_index i \
+                     JOIN pg_class idx ON idx.oid = i.indexrelid \
+                     JOIN pg_class t ON t.oid = i.indrelid \
+                     JOIN pg_namespace n ON n.oid = t.relnamespace \
+                     JOIN pg_am am ON am.oid = idx.relam \
+                     WHERE n.nspname = $1 AND t.relname = $2 \
+                     ORDER BY i.indisprimary DESC, idx.relname",
+                )
+                .bind(schema)
+                .bind(table)
+                .fetch_all(&mut *conn)
+                .await?;
+                for (name, unique, primary, method, columns) in indexes {
+                    let kind = if primary {
+                        "主键索引"
+                    } else if unique {
+                        "唯一索引"
+                    } else {
+                        "索引"
+                    };
+                    rows.push(TableKeyRow {
+                        name,
+                        kind: kind.into(),
+                        columns: columns.unwrap_or_default(),
+                        detail: method,
+                    });
+                }
+                let constraints: Vec<(String, String, String)> = sqlx::query_as(
+                    "SELECT c.conname::text, c.contype::text, pg_get_constraintdef(c.oid) \
+                     FROM pg_constraint c \
+                     JOIN pg_class t ON t.oid = c.conrelid \
+                     JOIN pg_namespace n ON n.oid = t.relnamespace \
+                     WHERE n.nspname = $1 AND t.relname = $2 AND c.contype IN ('f', 'c') \
+                     ORDER BY c.conname",
+                )
+                .bind(schema)
+                .bind(table)
+                .fetch_all(&mut *conn)
+                .await?;
+                for (name, contype, definition) in constraints {
+                    // Local columns sit between the first pair of parentheses.
+                    let columns = if contype == "f" {
+                        match (definition.find('('), definition.find(')')) {
+                            (Some(open), Some(close)) if close > open => {
+                                definition[open + 1..close].to_string()
+                            }
+                            _ => String::new(),
+                        }
+                    } else {
+                        String::new()
+                    };
+                    rows.push(TableKeyRow {
+                        name,
+                        kind: if contype == "f" { "外键".into() } else { "检查".into() },
+                        columns,
+                        detail: definition,
+                    });
+                }
+            }
+            Self::Sqlite(conn) => {
+                let indexes: Vec<(String, i64, String)> = sqlx::query_as(
+                    "SELECT name, \"unique\", origin FROM pragma_index_list(?)",
+                )
+                .bind(table)
+                .fetch_all(&mut *conn)
+                .await?;
+                let mut has_pk_index = false;
+                for (name, unique, origin) in indexes {
+                    let columns: Vec<String> = sqlx::query_scalar(
+                        "SELECT name FROM pragma_index_info(?) ORDER BY seqno",
+                    )
+                    .bind(&name)
+                    .fetch_all(&mut *conn)
+                    .await?;
+                    let kind = if origin == "pk" {
+                        has_pk_index = true;
+                        "主键索引"
+                    } else if unique == 1 {
+                        "唯一索引"
+                    } else {
+                        "索引"
+                    };
+                    rows.push(TableKeyRow {
+                        name,
+                        kind: kind.into(),
+                        columns: columns.join(", "),
+                        detail: String::new(),
+                    });
+                }
+                if !has_pk_index {
+                    // Rowid tables have no backing index for their primary key.
+                    let pk_columns: Vec<String> = sqlx::query_scalar(
+                        "SELECT name FROM pragma_table_info(?) WHERE pk > 0 ORDER BY pk",
+                    )
+                    .bind(table)
+                    .fetch_all(&mut *conn)
+                    .await?;
+                    if !pk_columns.is_empty() {
+                        rows.insert(
+                            0,
+                            TableKeyRow {
+                                name: "PRIMARY KEY".into(),
+                                kind: "主键索引".into(),
+                                columns: pk_columns.join(", "),
+                                detail: String::new(),
+                            },
+                        );
+                    }
+                }
+                // (id, table, from, to, on_update, on_delete), grouped by id below.
+                let fk_rows: Vec<(i64, String, String, Option<String>, String, String)> =
+                    sqlx::query_as(
+                        "SELECT id, \"table\", \"from\", \"to\", on_update, on_delete \
+                         FROM pragma_foreign_key_list(?) ORDER BY id, seq",
+                    )
+                    .bind(table)
+                    .fetch_all(&mut *conn)
+                    .await?;
+                let mut fk_groups: Vec<(i64, Vec<String>, String, Vec<String>, String, String)> =
+                    Vec::new();
+                for (id, ref_table, from, to, on_update, on_delete) in fk_rows {
+                    match fk_groups.iter_mut().find(|group| group.0 == id) {
+                        Some(group) => {
+                            group.1.push(from);
+                            if let Some(to) = to {
+                                group.3.push(to);
+                            }
+                        }
+                        None => fk_groups.push((
+                            id,
+                            vec![from],
+                            ref_table,
+                            to.into_iter().collect(),
+                            on_update,
+                            on_delete,
+                        )),
+                    }
+                }
+                for (id, columns, ref_table, ref_columns, on_update, on_delete) in fk_groups {
+                    let mut detail = if ref_columns.is_empty() {
+                        format!("→ {ref_table}")
+                    } else {
+                        format!("→ {}({})", ref_table, ref_columns.join(", "))
+                    };
+                    if on_delete != "NO ACTION" {
+                        detail.push_str(&format!(" ON DELETE {on_delete}"));
+                    }
+                    if on_update != "NO ACTION" {
+                        detail.push_str(&format!(" ON UPDATE {on_update}"));
+                    }
+                    rows.push(TableKeyRow {
+                        name: format!("fk_{id}"),
+                        kind: "外键".into(),
+                        columns: columns.join(", "),
+                        detail,
+                    });
+                }
+            }
+        }
+        Ok(rows)
     }
 
     /// Loads tables of `selected` databases (MySQL), or of the connected database otherwise.
@@ -1243,14 +1615,50 @@ mod tests {
     }
 
     #[test]
+    fn sqlite_table_keys_lists_indexes_and_foreign_keys() {
+        let path = temp_path("keys.db");
+        block_on(async {
+            let options = SqliteConnectOptions::new().filename(&path).create_if_missing(true);
+            let mut conn = SqliteConnection::connect_with(&options).await.unwrap();
+            for sql in [
+                "CREATE TABLE parent (id INTEGER PRIMARY KEY, code TEXT UNIQUE)",
+                "CREATE TABLE child (id INTEGER PRIMARY KEY, \
+                     parent_id INTEGER NOT NULL REFERENCES parent(id) ON DELETE CASCADE, \
+                     name TEXT)",
+                "CREATE INDEX idx_child_name ON child(name)",
+                "CREATE UNIQUE INDEX uq_child_parent ON child(parent_id)",
+            ] {
+                conn.execute(sql).await.unwrap();
+            }
+            conn.close().await.unwrap();
+        });
+        let keys = block_on(table_keys(sqlite(&path), "main".into(), "child".into())).unwrap();
+        let find = |kind: &str| keys.iter().find(|row| row.kind == kind);
+        let pk = find("主键索引").expect("primary key row");
+        assert_eq!(pk.columns, "id");
+        let index = find("索引").expect("plain index row");
+        assert_eq!((index.name.as_str(), index.columns.as_str()), ("idx_child_name", "name"));
+        let unique = find("唯一索引").expect("unique index row");
+        assert_eq!(unique.columns, "parent_id");
+        let fk = find("外键").expect("foreign key row");
+        assert_eq!(fk.columns, "parent_id");
+        assert!(fk.detail.contains("→ parent(id)"), "detail: {}", fk.detail);
+        assert!(fk.detail.contains("ON DELETE CASCADE"), "detail: {}", fk.detail);
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
     fn sqlite_table_columns_in_order() {
         let path = temp_path("columns.db");
         block_on(async {
             let options = SqliteConnectOptions::new().filename(&path).create_if_missing(true);
             let mut conn = SqliteConnection::connect_with(&options).await.unwrap();
-            conn.execute("CREATE TABLE t (id INTEGER, \"full name\" TEXT, age INTEGER)")
-                .await
-                .unwrap();
+            conn.execute(
+                "CREATE TABLE t (id INTEGER NOT NULL DEFAULT 7, \"full name\" TEXT, age INTEGER DEFAULT 18)",
+            )
+            .await
+            .unwrap();
+            conn.execute("CREATE INDEX idx_t_age ON t(age)").await.unwrap();
             conn.close().await.unwrap();
         });
         let columns = block_on(table_columns(sqlite(&path), "main".into(), "t".into())).unwrap();
@@ -1261,6 +1669,21 @@ mod tests {
         assert_eq!(
             columns.iter().map(|c| c.data_type.as_str()).collect::<Vec<_>>(),
             ["integer", "text", "integer"]
+        );
+        assert_eq!(
+            columns.iter().map(|c| c.nullable).collect::<Vec<_>>(),
+            [false, true, true]
+        );
+        assert_eq!(
+            columns
+                .iter()
+                .map(|c| c.default_value.as_deref())
+                .collect::<Vec<_>>(),
+            [Some("7"), None, Some("18")]
+        );
+        assert_eq!(
+            columns.iter().map(|c| c.indexed).collect::<Vec<_>>(),
+            [false, false, true]
         );
         let missing = block_on(table_columns(sqlite(&path), "main".into(), "nope".into())).unwrap();
         assert!(missing.is_empty());
@@ -1476,6 +1899,12 @@ mod tests {
         let selected = info.databases.iter().map(String::as_str).collect::<Vec<_>>();
         let all = server_from_env("RSS_TEST_POSTGRES", Dialect::PostgreSql, &selected).unwrap();
         let schema = block_on(load_schema(all)).unwrap();
+        let names: Vec<_> = schema.iter().map(|db| db.name.as_str()).collect();
+        assert_eq!(names, selected);
+
+        // No selection: every accessible database is listed, not just the default.
+        let unselected = server_from_env("RSS_TEST_POSTGRES", Dialect::PostgreSql, &[]).unwrap();
+        let schema = block_on(load_schema(unselected)).unwrap();
         let names: Vec<_> = schema.iter().map(|db| db.name.as_str()).collect();
         assert_eq!(names, selected);
 

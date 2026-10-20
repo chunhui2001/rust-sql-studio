@@ -10,8 +10,11 @@ use gpui_kit::component::{
     h_flex, h_resizable,
     input::{Escape, IndentInline, Input, InputEvent, InputState, OutdentInline, Search},
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+    IndexPath,
     resizable_panel,
     scroll::{Scrollbar, ScrollbarMode},
+    searchable_list::SearchableVec,
+    select::{SelectEvent, SelectState},
     tab::{Tab, TabBar},
     table::{ColumnSort, DataTable, TableEvent, TableState},
     tooltip::Tooltip,
@@ -22,10 +25,10 @@ use gpui_kit::*;
 
 use crate::db;
 use crate::models::{CellValue, ConnectionConfig, QueryResult};
-use crate::sql::filter_sql::{OrderDir, filtered_select_sql, limit_from_sql};
+use crate::sql::filter_sql::{FilterOperator, OrderDir, filtered_query_sql};
 use crate::ui::dialog_center::DialogCentering;
 use crate::ui::history_panel::HistoryPanel;
-use crate::ui::result_grid::{ResultGrid, SaveCellEdit};
+use crate::ui::result_grid::{ColumnFilter, ResultGrid, SaveCellEdit};
 use crate::ui::row_details::RowDetails;
 use crate::ui::saved_sql_panel::SavedSqlPanel;
 use crate::ui::{
@@ -184,6 +187,8 @@ struct ResultSet {
     sql: SharedString,
     /// Full SQL to re-run for refresh.
     query: String,
+    /// SQL that produced this result set; header filters only append to it.
+    base_query: String,
     config: ConnectionConfig,
     database: SharedString,
     columns: usize,
@@ -222,6 +227,8 @@ pub struct ResultPanel {
     cell_menu: Option<CellContextMenu>,
     /// Owns ResultTable shortcuts without focusing DataTable (avoids keyboard focus ring).
     result_table_focus: FocusHandle,
+    /// Filter column whose Enter triggered a reload; refocused when it lands.
+    pending_filter_focus: Option<usize>,
 }
 
 impl EventEmitter<ResultPanelEvent> for ResultPanel {}
@@ -245,6 +252,7 @@ impl ResultPanel {
             table_fullscreen: false,
             cell_menu: None,
             result_table_focus: cx.focus_handle(),
+            pending_filter_focus: None,
         }
     }
 
@@ -383,6 +391,7 @@ impl ResultPanel {
             table: table.clone(),
             sql: one_line(sql).into(),
             query: sql.to_string(),
+            base_query: sql.to_string(),
             config,
             database,
             columns,
@@ -511,6 +520,7 @@ impl ResultPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let pending_filter_focus = self.pending_filter_focus.take();
         let Some(set) = &mut self.result_set else {
             return;
         };
@@ -529,10 +539,12 @@ impl ResultPanel {
         // Re-wire filter Change watchers if column filters survived the reload.
         set.filter_subscriptions.clear();
         let table = set.table.clone();
-        if let Some(inputs) = table.read(cx).delegate().filter_inputs() {
-            set.filter_subscriptions = inputs
+        let filter_inputs = table.read(cx).delegate().filter_inputs();
+        if let Some(inputs) = &filter_inputs {
+            let mut subscriptions: Vec<Subscription> = inputs
                 .iter()
-                .map(|input| {
+                .enumerate()
+                .map(|(ix, input)| {
                     let table = table.clone();
                     cx.subscribe(input, move |this, _, event: &InputEvent, cx| match event {
                         InputEvent::Change => {
@@ -543,16 +555,30 @@ impl ResultPanel {
                             });
                             cx.notify();
                         }
-                        InputEvent::PressEnter { .. } => this.apply_filter_sql(cx),
+                        InputEvent::PressEnter { .. } => {
+                            this.pending_filter_focus = Some(ix);
+                            this.apply_filter_sql(cx);
+                        }
                         _ => {}
                     })
                 })
                 .collect();
+            if let Some(operators) = table.read(cx).delegate().filter_operators() {
+                subscriptions.extend(Self::operator_subscriptions(&table, &operators, cx));
+            }
+            set.filter_subscriptions = subscriptions;
         }
         self.message = None;
         self.active = ResultTab::ResultSet;
         self.sql_copied_flash = false;
-        window.focus(&self.result_table_focus, cx);
+        // After a filter Enter, give the caret back to that filter box.
+        let refocused = pending_filter_focus
+            .and_then(|ix| filter_inputs.as_ref().and_then(|inputs| inputs.get(ix).cloned()))
+            .map(|input| input.update(cx, |input, cx| input.focus(window, cx)))
+            .is_some();
+        if !refocused {
+            window.focus(&self.result_table_focus, cx);
+        }
         cx.notify();
     }
 
@@ -1106,14 +1132,17 @@ impl ResultPanel {
         });
     }
 
-    /// Rebuilds the footer SELECT from column filters / sort (table-source result sets only).
+    /// Rebuilds the SELECT from column filters / sort and re-runs it against
+    /// the database (table-source result sets only).
     fn apply_filter_sql(&mut self, cx: &mut Context<Self>) {
         let Some(sql) = self.rebuild_source_sql(cx) else {
             return;
         };
         if let Some(set) = &mut self.result_set {
+            set.query = sql.clone();
             set.sql = one_line(&sql).into();
         }
+        cx.emit(ResultPanelEvent::Reload);
         cx.notify();
     }
 
@@ -1125,6 +1154,7 @@ impl ResultPanel {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.pending_filter_focus = None;
         let Some(set) = &self.result_set else {
             return;
         };
@@ -1146,10 +1176,11 @@ impl ResultPanel {
         cx.notify();
     }
 
-    /// `SELECT * … [WHERE …] [ORDER BY …] LIMIT n` for the current table source, or `None`.
+    /// The base query plus header filter / sort additions, or `None` when the
+    /// result did not come from a single table.
     fn rebuild_source_sql(&self, cx: &App) -> Option<String> {
         let set = self.result_set.as_ref()?;
-        let source = set.source.as_ref()?;
+        set.source.as_ref()?;
         let grid = set.table.read(cx).delegate();
         let pairs = grid.filter_pairs(cx);
         let order = match grid.sort() {
@@ -1163,14 +1194,11 @@ impl ResultPanel {
                 .map(|name| (name.as_str(), OrderDir::Desc)),
             _ => None,
         };
-        let limit = limit_from_sql(&set.query).unwrap_or(200);
-        Some(filtered_select_sql(
+        Some(filtered_query_sql(
             set.config.kind,
-            &source.database,
-            &source.table,
+            &set.base_query,
             &pairs,
             order,
-            limit,
         ))
     }
 
@@ -1185,6 +1213,33 @@ impl ResultPanel {
         self.toggle_filters(window, cx);
     }
 
+    /// Subscriptions that re-run the local row filter when an operator changes.
+    fn operator_subscriptions(
+        table: &Entity<TableState<ResultGrid>>,
+        operators: &[Entity<SelectState<SearchableVec<SharedString>>>],
+        cx: &mut Context<Self>,
+    ) -> Vec<Subscription> {
+        operators
+            .iter()
+            .map(|operator| {
+                let table = table.clone();
+                cx.subscribe(
+                    operator,
+                    move |this, _, event: &SelectEvent<SearchableVec<SharedString>>, cx| {
+                        if matches!(event, SelectEvent::Confirm(_)) {
+                            this.cancel_all_cell_edits(cx);
+                            table.update(cx, |table, cx| {
+                                table.delegate_mut().refresh_rows(cx);
+                                cx.notify();
+                            });
+                            cx.notify();
+                        }
+                    },
+                )
+            })
+            .collect()
+    }
+
     /// Shows a filter box under every column name, or hides them and shows all rows again.
     fn toggle_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(set) = &mut self.result_set else {
@@ -1194,19 +1249,56 @@ impl ResultPanel {
         // Filtering rebuilds the row list; drop open edits so indices stay valid.
         set.edit_subscriptions.clear();
         if table.read(cx).delegate().is_filtering() {
+            self.pending_filter_focus = None;
             set.filter_subscriptions.clear();
-            set.sql = one_line(&set.query).into();
             table.update(cx, |table, cx| {
                 table.delegate_mut().set_filters(None, cx);
                 cx.notify();
             });
+            // Clear only the header-filter additions: restore the query that
+            // produced this table (its own conditions stay) and re-run it.
+            if set.query != set.base_query {
+                set.query = set.base_query.clone();
+                set.sql = one_line(&set.base_query).into();
+                cx.emit(ResultPanelEvent::Reload);
+            } else {
+                set.sql = one_line(&set.query).into();
+            }
         } else {
-            let inputs: Vec<Entity<InputState>> = (0..set.columns)
-                .map(|_| cx.new(|cx| InputState::new(window, cx).placeholder("过滤")))
-                .collect();
-            set.filter_subscriptions = inputs
+            let like_ix = FilterOperator::LABELS
                 .iter()
-                .map(|input| {
+                .position(|label| *label == "like")
+                .unwrap_or_default();
+            let filters: Vec<ColumnFilter> = (0..set.columns)
+                .map(|_| {
+                    let input = cx.new(|cx| InputState::new(window, cx).placeholder("过滤"));
+                    let operator = cx.new(|cx| {
+                        SelectState::new(
+                            SearchableVec::new(
+                                FilterOperator::LABELS
+                                    .iter()
+                                    .map(|label| SharedString::from(*label))
+                                    .collect::<Vec<_>>(),
+                            ),
+                            Some(IndexPath::new(like_ix)),
+                            window,
+                            cx,
+                        )
+                        .searchable(false)
+                    });
+                    ColumnFilter { input, operator }
+                })
+                .collect();
+            let inputs: Vec<Entity<InputState>> =
+                filters.iter().map(|filter| filter.input.clone()).collect();
+            let operators: Vec<Entity<SelectState<SearchableVec<SharedString>>>> = filters
+                .iter()
+                .map(|filter| filter.operator.clone())
+                .collect();
+            let mut subscriptions: Vec<Subscription> = inputs
+                .iter()
+                .enumerate()
+                .map(|(ix, input)| {
                     let table = table.clone();
                     cx.subscribe(input, move |this, _, event: &InputEvent, cx| match event {
                         InputEvent::Change => {
@@ -1217,16 +1309,21 @@ impl ResultPanel {
                             });
                             cx.notify();
                         }
-                        InputEvent::PressEnter { .. } => this.apply_filter_sql(cx),
+                        InputEvent::PressEnter { .. } => {
+                            this.pending_filter_focus = Some(ix);
+                            this.apply_filter_sql(cx);
+                        }
                         _ => {}
                     })
                 })
                 .collect();
+            subscriptions.extend(Self::operator_subscriptions(&table, &operators, cx));
+            set.filter_subscriptions = subscriptions;
             if let Some(first) = inputs.first() {
                 first.update(cx, |input, cx| input.focus(window, cx));
             }
             table.update(cx, |table, cx| {
-                table.delegate_mut().set_filters(Some(inputs), cx);
+                table.delegate_mut().set_filters(Some(filters), cx);
                 cx.notify();
             });
         }

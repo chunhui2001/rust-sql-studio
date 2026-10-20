@@ -7,6 +7,8 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, h_flex,
     input::{Escape, Input, InputState},
     menu::PopupMenu,
+    searchable_list::SearchableVec,
+    select::{Select, SelectState},
     v_flex,
     table::{Column, ColumnSort, TableDelegate, TableState},
 };
@@ -16,6 +18,7 @@ use gpui_kit::*;
 use crate::export::write_xlsx;
 use crate::models::{CellValue, QueryResult};
 use crate::sql::Dialect;
+use crate::sql::filter_sql::FilterOperator;
 use crate::sql::row_update::cell_sql_literal;
 use crate::sql::templates::{qualified_table, quote_ident};
 use crate::ui::{key_icon, selectable_text, unique_icon};
@@ -33,6 +36,10 @@ actions!(result_grid, [SaveCellEdit]);
 
 /// Key context while an in-cell edit Input is focused (⌘S → save).
 pub const CELL_EDIT_CONTEXT: &str = "ResultCellEdit";
+
+/// Key context on a header filter group (operator dropdown + value input);
+/// Tab bindings under it outrank DataTable's `Table` column navigation.
+pub const FILTER_CONTEXT: &str = "ResultFilter";
 
 /// Top band for column names = default header content height (32px row − 4+4 cell padding).
 /// Must match the unfiltered content box so names do not jump when filters open.
@@ -55,7 +62,7 @@ pub struct ResultGrid {
     /// Header sort changed: data column index and new direction (`Default` = cleared).
     on_sort: Rc<dyn Fn(usize, ColumnSort, &mut Window, &mut App)>,
     /// One filter box per column, shown under the column names while set.
-    filters: Option<Vec<Entity<InputState>>>,
+    filters: Option<Vec<ColumnFilter>>,
     sort: Option<(usize, ColumnSort)>,
     /// Rows highlighted by click / Shift-range / ⌘-toggle; the table itself selects one row at most.
     selected_rows: HashSet<usize>,
@@ -67,6 +74,24 @@ pub struct ResultGrid {
     edits: Vec<CellEdit>,
     /// Rows that just saved successfully; show a check briefly instead of the row number.
     saved_flash: HashSet<usize>,
+}
+
+/// One column's header filter: operator dropdown plus value input.
+#[derive(Clone)]
+pub struct ColumnFilter {
+    pub input: Entity<InputState>,
+    pub operator: Entity<SelectState<SearchableVec<SharedString>>>,
+}
+
+impl ColumnFilter {
+    /// Operator chosen in the dropdown (defaults to `like`).
+    pub fn operator_value(&self, cx: &App) -> FilterOperator {
+        self.operator
+            .read(cx)
+            .selected_value()
+            .map(|value| FilterOperator::from_label(value))
+            .unwrap_or_default()
+    }
 }
 
 pub struct CellEdit {
@@ -433,8 +458,8 @@ impl ResultGrid {
         self.filters.is_some()
     }
 
-    /// Non-empty column filters as `(column name, trimmed text)`.
-    pub fn filter_pairs(&self, cx: &App) -> Vec<(String, String)> {
+    /// Non-empty column filters as `(column name, operator, trimmed text)`.
+    pub fn filter_pairs(&self, cx: &App) -> Vec<(String, FilterOperator, String)> {
         let Some(filters) = &self.filters else {
             return Vec::new();
         };
@@ -442,21 +467,33 @@ impl ResultGrid {
             .columns
             .iter()
             .zip(filters.iter())
-            .filter_map(|(name, input)| {
-                let value = input.read(cx).value().trim().to_string();
-                (!value.is_empty()).then(|| (name.clone(), value))
+            .filter_map(|(name, filter)| {
+                let value = filter.input.read(cx).value().trim().to_string();
+                (!value.is_empty())
+                    .then(|| (name.clone(), filter.operator_value(cx), value))
             })
             .collect()
     }
 
-    pub fn set_filters(&mut self, filters: Option<Vec<Entity<InputState>>>, cx: &App) {
+    pub fn set_filters(&mut self, filters: Option<Vec<ColumnFilter>>, cx: &App) {
         self.filters = filters;
         self.refresh_rows(cx);
     }
 
     /// Filter inputs currently shown under column headers, if any.
     pub fn filter_inputs(&self) -> Option<Vec<Entity<InputState>>> {
-        self.filters.clone()
+        self.filters
+            .as_ref()
+            .map(|filters| filters.iter().map(|filter| filter.input.clone()).collect())
+    }
+
+    /// Filter operator dropdowns currently shown under column headers, if any.
+    pub fn filter_operators(
+        &self,
+    ) -> Option<Vec<Entity<SelectState<SearchableVec<SharedString>>>>> {
+        self.filters
+            .as_ref()
+            .map(|filters| filters.iter().map(|filter| filter.operator.clone()).collect())
     }
 
     /// Focuses the next (`forward`) or previous filter box; wraps at the ends.
@@ -471,27 +508,42 @@ impl ResultGrid {
         if filters.is_empty() {
             return None;
         }
-        let current = filters
+        let len = filters.len();
+        let current_input = filters
             .iter()
-            .position(|f| f.read(cx).focus_handle(cx).is_focused(window));
-        let next = match current {
-            Some(i) if forward => (i + 1) % filters.len(),
-            Some(0) => filters.len() - 1,
-            Some(i) => i - 1,
-            None if forward => 0,
-            None => filters.len() - 1,
+            .position(|f| f.input.read(cx).focus_handle(cx).is_focused(window));
+        let current_operator = filters
+            .iter()
+            .position(|f| f.operator.read(cx).focus_handle(cx).is_focused(window));
+        let next = match (current_input, current_operator) {
+            // From a dropdown: Tab lands on its own column's input first.
+            (_, Some(i)) if forward => i,
+            (_, Some(0)) => len - 1,
+            (_, Some(i)) => i - 1,
+            (Some(i), None) if forward => (i + 1) % len,
+            (Some(0), None) => len - 1,
+            (Some(i), None) => i - 1,
+            (None, None) if forward => 0,
+            (None, None) => len - 1,
         };
-        filters[next].update(cx, |input, cx| input.focus(window, cx));
+        filters[next]
+            .input
+            .update(cx, |input, cx| input.focus(window, cx));
         Some(next)
     }
 
     /// Recomputes the shown rows: the loaded ones that pass the filters, in the chosen order.
     pub fn refresh_rows(&mut self, cx: &App) {
-        let filters: Vec<String> = self
+        let filters: Vec<(FilterOperator, String)> = self
             .filters
             .iter()
             .flatten()
-            .map(|input| input.read(cx).value().trim().to_lowercase())
+            .map(|filter| {
+                (
+                    filter.operator_value(cx),
+                    filter.input.read(cx).value().trim().to_string(),
+                )
+            })
             .collect();
         let mut rows: Vec<_> = self
             .original_rows
@@ -758,23 +810,67 @@ impl TableDelegate for ResultGrid {
                     )
                     .child(self.render_sort_icon(col_ix, cx)),
             )
-            .when_some(self.filters.as_ref().and_then(|f| f.get(col_ix)), |this, input| {
+            .when_some(self.filters.as_ref().and_then(|f| f.get(col_ix)), |this, filter| {
+                // The group owns the only border; its color never changes on focus.
+                let divider = cx.theme().input;
                 this.child(
                     // Typing and clicking here must not sort or drag the column.
                     div()
                         .id(("column-filter", col_ix))
+                        .key_context(FILTER_CONTEXT)
                         .pt(HEADER_NAME_BAND)
                         .w_full()
                         .min_w_0()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(|_, _, cx| cx.stop_propagation())
                         .child(
-                            Input::new(input)
-                                .xsmall()
+                            h_flex()
                                 .w_full()
+                                .min_w_0()
+                                .items_center()
+                                .border_1()
+                                .border_color(divider)
                                 .rounded_none()
-                                .cleanable(true)
-                                .font_family(cx.theme().mono_font_family.clone()),
+                                .bg(cx.theme().background)
+                                .child(
+                                    // Select's root is size_full; without a fixed-width
+                                    // box it eats the row and squeezes the input to 0.
+                                    div()
+                                        .w(px(20.))
+                                        .flex_none()
+                                        .bg(cx.theme().muted)
+                                        .text_color(cx.theme().foreground)
+                                        .child(
+                                            // Arrow only: the selected label inherits
+                                            // transparent text; the caret keeps its own color.
+                                            Select::new(&filter.operator)
+                                                .xsmall()
+                                                .appearance(false)
+                                                .text_color(cx.theme().transparent)
+                                                .px_0()
+                                                .left(px(-3.))
+                                                .icon(Icon::new(IconName::ChevronDown))
+                                                .menu_width(px(88.)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .border_l_1()
+                                        .border_color(divider)
+                                        .child(
+                                            Input::new(&filter.input)
+                                                .xsmall()
+                                                .w_full()
+                                                .rounded_none()
+                                                .bordered(false)
+                                                .cleanable(true)
+                                                .font_family(
+                                                    cx.theme().mono_font_family.clone(),
+                                                ),
+                                        ),
+                                ),
                         ),
                 )
             })
@@ -1003,11 +1099,59 @@ fn row_select_marker(color: Hsla) -> impl IntoElement {
         .child(Icon::default().data(TRI).text_color(color).with_size(px(6.)))
 }
 
-/// Whether every non-empty filter (lowercased, one per column) occurs in its cell, ignoring case.
-fn row_matches(row: &[CellValue], filters: &[String]) -> bool {
+/// Orders a cell against a typed filter value: numerically when both sides
+/// are numbers, otherwise by lowercased display text.
+fn compare_cell(cell: &CellValue, raw: &str) -> std::cmp::Ordering {
+    let cell_number = match cell {
+        CellValue::Int(v) => Some(*v as f64),
+        CellValue::Float(v) => Some(*v),
+        _ => None,
+    };
+    if let (Some(cell), Ok(raw)) = (cell_number, raw.trim().parse::<f64>()) {
+        return cell.total_cmp(&raw);
+    }
+    cell.display()
+        .to_lowercase()
+        .cmp(&raw.trim().to_lowercase())
+}
+
+/// Whether one cell satisfies a column filter under its operator.
+fn cell_matches(cell: &CellValue, operator: FilterOperator, raw: &str) -> bool {
+    use std::cmp::Ordering;
+    if raw.is_empty() {
+        return true;
+    }
+    if matches!(cell, CellValue::Null) {
+        return false;
+    }
+    match operator {
+        FilterOperator::Like => cell
+            .display()
+            .to_lowercase()
+            .contains(&raw.to_lowercase()),
+        FilterOperator::Eq => compare_cell(cell, raw) == Ordering::Equal,
+        FilterOperator::Gt => compare_cell(cell, raw) == Ordering::Greater,
+        FilterOperator::Lt => compare_cell(cell, raw) == Ordering::Less,
+        FilterOperator::Le => compare_cell(cell, raw) != Ordering::Greater,
+        FilterOperator::Ge => compare_cell(cell, raw) != Ordering::Less,
+        FilterOperator::In => FilterOperator::parts(raw)
+            .iter()
+            .any(|part| compare_cell(cell, part) == Ordering::Equal),
+        FilterOperator::Between => {
+            let parts = FilterOperator::parts(raw);
+            // Mirror the SQL builder: an incomplete range filters nothing.
+            parts.len() != 2
+                || (compare_cell(cell, parts[0]) != Ordering::Less
+                    && compare_cell(cell, parts[1]) != Ordering::Greater)
+        }
+    }
+}
+
+/// Whether every column filter matches its cell in `row`.
+fn row_matches(row: &[CellValue], filters: &[(FilterOperator, String)]) -> bool {
     row.iter()
         .zip(filters)
-        .all(|(cell, filter)| filter.is_empty() || cell.display().to_lowercase().contains(filter.as_str()))
+        .all(|(cell, (operator, raw))| cell_matches(cell, *operator, raw))
 }
 
 fn csv_cell(value: &CellValue) -> String {

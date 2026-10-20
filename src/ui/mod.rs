@@ -38,6 +38,12 @@ const MINIMIZE_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="
 const KEY_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="31" height="24" viewBox="0 0 31 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="24" height="17" rx="4"/><path d="M8.5 8v9"/><path d="M8.5 8h4a2.5 2.5 0 0 1 0 5H8.5"/><path d="M15.5 8v9"/><path d="m15.5 12.5 7-4.5"/><path d="m15.5 12.5 7 4.5"/></svg>"#;
 /// Unique-constraint marker: rounded badge with letter U (shape ≠ key).
 const UNIQUE_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="17" height="17" rx="4"/><path d="M8.5 8v5.5a3.5 3.5 0 0 0 7 0V8"/></svg>"#;
+/// Plain-index marker: rounded badge with letter I.
+const INDEX_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="17" height="17" rx="4"/><path d="M12 8v8"/><path d="M9.5 8h5"/><path d="M9.5 16h5"/></svg>"#;
+/// Foreign-key marker: badge with letters F and K (same geometry as the PK badge).
+const FK_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="31" height="24" viewBox="0 0 31 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="24" height="17" rx="4"/><path d="M8.5 8v9"/><path d="M8.5 8h4.5"/><path d="M8.5 12.5h3.5"/><path d="M15.5 8v9"/><path d="m15.5 12.5 7-4.5"/><path d="m15.5 12.5 7 4.5"/></svg>"#;
+/// Check-constraint marker: rounded badge with a check mark.
+const CHECK_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="17" height="17" rx="4"/><path d="m8.2 12.4 2.5 2.5 5.1-5.6"/></svg>"#;
 
 /// Copy-button glyph with a thinner stroke; color comes from the button (`muted` → `foreground` on hover).
 pub fn copy_icon() -> Icon {
@@ -64,6 +70,19 @@ pub fn key_icon(color: Hsla) -> Icon {
 
 pub fn unique_icon(color: Hsla) -> Icon {
     thin_icon(UNIQUE_ICON, color)
+}
+
+pub fn index_icon(color: Hsla) -> Icon {
+    thin_icon(INDEX_ICON, color)
+}
+
+pub fn fk_icon(color: Hsla) -> Icon {
+    // Same size as the PK badge (two letters).
+    thin_icon(FK_ICON, color).w(px(15.5)).h(px(12.))
+}
+
+pub fn check_icon(color: Hsla) -> Icon {
+    thin_icon(CHECK_ICON, color)
 }
 
 /// Rounded, bordered container used by every panel in the workspace.
