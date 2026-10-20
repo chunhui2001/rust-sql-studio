@@ -1,12 +1,16 @@
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, IndexPath, Sizable as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
+    combobox::{Combobox, ComboboxEvent, ComboboxState},
     h_flex,
     input::{Input, InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
     resizable_panel,
+    searchable_list::SearchableVec,
     tooltip::Tooltip,
-    v_flex, v_resizable, ActiveTheme as _, Sizable as _,
+    v_flex, v_resizable,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -24,6 +28,7 @@ struct EditableColumn {
     name: Entity<InputState>,
     data_type: SharedString,
     primary_key: bool,
+    auto_increment: bool,
     unique: bool,
     indexed: bool,
     nullable: bool,
@@ -32,12 +37,26 @@ struct EditableColumn {
     _subscriptions: Vec<Subscription>,
 }
 
+struct EditableIndex {
+    name: Entity<InputState>,
+    kind: SharedString,
+    algorithm: SharedString,
+    columns: Entity<ComboboxState<SearchableVec<SharedString>>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+struct KeyRow {
+    source: TableKeyRow,
+    editable: Option<EditableIndex>,
+    primary_auto_increment: bool,
+}
+
 pub struct TableStructure {
     config: ConnectionConfig,
     database: SharedString,
     table: SharedString,
     columns: Vec<EditableColumn>,
-    keys: Vec<TableKeyRow>,
+    keys: Vec<KeyRow>,
     loading: bool,
     error: Option<SharedString>,
     _load_task: Option<Task<()>>,
@@ -75,6 +94,80 @@ impl TableStructure {
         &self.table
     }
 
+    fn refresh_index_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let names: Vec<SharedString> = self
+            .columns
+            .iter()
+            .map(|column| SharedString::from(column.name.read(cx).value().to_string()))
+            .filter(|name| !name.trim().is_empty())
+            .collect();
+        for row in &self.keys {
+            if let Some(editable) = &row.editable {
+                editable.columns.update(cx, |state, cx| {
+                    let selected = state.selected_values();
+                    state.set_items(SearchableVec::new(names.clone()), window, cx);
+                    state.set_selected_values(&selected, window, cx);
+                });
+            }
+        }
+    }
+
+    fn add_column(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let data_type = self.type_options().first().copied().unwrap_or_default();
+        let column = TableColumn {
+            name: String::new(),
+            data_type: data_type.to_string(),
+            comment: String::new(),
+            primary_key: false,
+            auto_increment: false,
+            unique: false,
+            indexed: false,
+            nullable: true,
+            default_value: None,
+        };
+        self.columns.push(self.editable_column(column, window, cx));
+        cx.notify();
+    }
+
+    fn add_index(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let columns: Vec<TableColumn> = self
+            .columns
+            .iter()
+            .map(|column| TableColumn {
+                name: column.name.read(cx).value().to_string(),
+                data_type: column.data_type.to_string(),
+                comment: column.comment.read(cx).value().to_string(),
+                primary_key: column.primary_key,
+                auto_increment: column.auto_increment,
+                unique: column.unique,
+                indexed: column.indexed,
+                nullable: column.nullable,
+                default_value: {
+                    let value = column.default_value.read(cx).value().to_string();
+                    (!value.is_empty()).then_some(value)
+                },
+            })
+            .collect();
+        let algorithm = self
+            .index_algorithm_options()
+            .first()
+            .copied()
+            .unwrap_or_default();
+        let row = self.key_row(
+            TableKeyRow {
+                name: String::new(),
+                kind: "索引".into(),
+                columns: String::new(),
+                detail: algorithm.into(),
+            },
+            &columns,
+            window,
+            cx,
+        );
+        self.keys.push(row);
+        cx.notify();
+    }
+
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.loading = true;
         self.error = None;
@@ -97,15 +190,21 @@ impl TableStructure {
             let (result, keys) = load.await;
             _ = this.update_in(cx, |this, window, cx| {
                 this.loading = false;
-                this.keys = keys;
                 match result {
                     Ok(columns) => {
+                        this.keys = keys
+                            .into_iter()
+                            .map(|key| this.key_row(key, &columns, window, cx))
+                            .collect();
                         this.columns = columns
                             .into_iter()
                             .map(|column| this.editable_column(column, window, cx))
                             .collect();
                     }
-                    Err(error) => this.error = Some(error.into()),
+                    Err(error) => {
+                        this.keys.clear();
+                        this.error = Some(error.into());
+                    }
                 }
                 cx.notify();
             });
@@ -142,13 +241,20 @@ impl TableStructure {
                 cx.notify();
             }
         };
-        let name_subscription = cx.subscribe(&name, notify);
+        let name_subscription =
+            cx.subscribe_in(&name, window, |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.refresh_index_columns(window, cx);
+                    cx.notify();
+                }
+            });
         let comment_subscription = cx.subscribe(&comment, notify);
         let default_subscription = cx.subscribe(&default_value, notify);
         EditableColumn {
             name,
             data_type: column.data_type.into(),
             primary_key: column.primary_key,
+            auto_increment: column.auto_increment,
             unique: column.unique,
             indexed: column.indexed,
             nullable: column.nullable,
@@ -159,6 +265,91 @@ impl TableStructure {
                 comment_subscription,
                 default_subscription,
             ],
+        }
+    }
+
+    fn key_row(
+        &self,
+        source: TableKeyRow,
+        table_columns: &[TableColumn],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> KeyRow {
+        let is_index = matches!(source.kind.as_str(), "主键索引" | "唯一索引" | "索引");
+        let primary_auto_increment = source.kind == "主键索引"
+            && source.columns.split(", ").any(|name| {
+                table_columns.iter().any(|column| {
+                    column.name == name && column.primary_key && column.auto_increment
+                })
+            });
+        let algorithm = if source.detail.is_empty()
+            && self.config.kind == crate::sql::Dialect::Sqlite
+            && is_index
+        {
+            "BTREE"
+        } else {
+            source.detail.as_str()
+        };
+        let editable = is_index.then(|| {
+            let name = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("索引名称")
+                    .default_value(source.name.clone())
+            });
+            let selected_columns: Vec<SharedString> = source
+                .columns
+                .split(", ")
+                .filter(|name| !name.is_empty())
+                .map(SharedString::from)
+                .collect();
+            let available_columns = table_columns
+                .iter()
+                .filter(|column| !column.name.trim().is_empty())
+                .map(|column| SharedString::from(column.name.clone()))
+                .collect::<Vec<_>>();
+            let selected_indices = selected_columns
+                .iter()
+                .filter_map(|selected| {
+                    available_columns
+                        .iter()
+                        .position(|column| column == selected)
+                        .map(IndexPath::new)
+                })
+                .collect();
+            let columns = cx.new(|cx| {
+                ComboboxState::new(
+                    SearchableVec::new(available_columns.to_vec()),
+                    selected_indices,
+                    window,
+                    cx,
+                )
+                .multiple(true)
+                .searchable(true)
+            });
+            let name_subscription = cx.subscribe(&name, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
+            let columns_subscription = cx.subscribe(
+                &columns,
+                |_: &mut TableStructure,
+                 _: Entity<ComboboxState<SearchableVec<SharedString>>>,
+                 _: &ComboboxEvent<SearchableVec<SharedString>>,
+                 cx| cx.notify(),
+            );
+            EditableIndex {
+                name,
+                kind: source.kind.clone().into(),
+                algorithm: algorithm.into(),
+                columns,
+                _subscriptions: vec![name_subscription, columns_subscription],
+            }
+        });
+        KeyRow {
+            source,
+            editable,
+            primary_auto_increment,
         }
     }
 
@@ -186,6 +377,14 @@ impl TableStructure {
             crate::sql::Dialect::Sqlite => &["INTEGER", "TEXT", "REAL", "BLOB", "NUMERIC"],
         }
     }
+
+    fn index_algorithm_options(&self) -> &'static [&'static str] {
+        match self.config.kind {
+            crate::sql::Dialect::MySql => &["BTREE", "HASH", "RTREE"],
+            crate::sql::Dialect::PostgreSql => &["btree", "hash", "gist", "gin", "brin", "spgist"],
+            crate::sql::Dialect::Sqlite => &["BTREE"],
+        }
+    }
 }
 
 impl Render for TableStructure {
@@ -193,11 +392,14 @@ impl Render for TableStructure {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let types = self.type_options();
+        let algorithms = self.index_algorithm_options();
         let rows = self.columns.iter().enumerate().map(|(ix, column)| {
             let panel = cx.entity().downgrade();
             h_flex()
+                .h(px(32.))
                 .items_center()
                 .gap_3()
+                .pl_3()
                 .pr_4()
                 .border_b_1()
                 .border_color(theme.border)
@@ -206,6 +408,7 @@ impl Render for TableStructure {
                 } else {
                     theme.background
                 })
+                .text_sm()
                 .child({
                     let badge_color = theme.foreground;
                     let marker = if column.primary_key {
@@ -231,17 +434,18 @@ impl Render for TableStructure {
                         Some((icon, tip)) => div()
                             .id(("column-index", ix))
                             .w(px(36.))
-                            .h(px(36.))
+                            .flex_none()
+                            .h(px(32.))
                             .flex()
                             .items_center()
                             .justify_end()
                             .child(icon)
                             .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
                             .into_any_element(),
-                        None => div().w(px(36.)).h(px(36.)).into_any_element(),
+                        None => div().w(px(36.)).flex_none().h(px(32.)).into_any_element(),
                     }
                 })
-                .child(Input::new(&column.name).small().w(px(240.)))
+                .child(Input::new(&column.name).small().w(px(240.)).flex_none())
                 .child(
                     Button::new(("column-type", ix))
                         .outline()
@@ -294,9 +498,14 @@ impl Render for TableStructure {
                 .child(Input::new(&column.comment).small().flex_1().min_w_0())
         });
         let key_rows = self.keys.iter().enumerate().map(|(ix, key)| {
+            let kind = key
+                .editable
+                .as_ref()
+                .map_or(key.source.kind.as_ref(), |editable| editable.kind.as_ref());
             h_flex()
                 .items_center()
                 .gap_3()
+                .pl_3()
                 .pr_4()
                 .h(px(32.))
                 .border_b_1()
@@ -309,7 +518,7 @@ impl Render for TableStructure {
                 .text_sm()
                 .child({
                     let badge_color = theme.foreground;
-                    let (icon, tip) = match key.kind.as_str() {
+                    let (icon, tip) = match kind {
                         "主键索引" => (key_icon(badge_color).into_any_element(), "主键索引"),
                         "唯一索引" => (
                             unique_icon(badge_color)
@@ -334,38 +543,170 @@ impl Render for TableStructure {
                     div()
                         .id(("key-index", ix))
                         .w(px(36.))
+                        .flex_none()
                         .flex()
                         .justify_end()
                         .child(icon)
                         .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
                 })
-                .child(
+                .child(if let Some(editable) = &key.editable {
+                    div()
+                        .h(px(32.))
+                        .flex()
+                        .items_center()
+                        .child(Input::new(&editable.name).small().w(px(240.)))
+                        .flex_none()
+                        .into_any_element()
+                } else {
                     div()
                         .w(px(240.))
+                        .flex_none()
                         .whitespace_nowrap()
                         .overflow_hidden()
                         .text_ellipsis()
-                        .child(key.name.clone()),
-                )
-                .child(div().w(px(110.)).child(key.kind.clone()))
-                .child(
+                        .child(key.source.name.clone())
+                        .into_any_element()
+                })
+                .child(if let Some(editable) = &key.editable {
+                    let panel = cx.entity().downgrade();
+                    div()
+                        .h(px(32.))
+                        .flex()
+                        .items_center()
+                        .child(
+                            Button::new(("index-type", ix))
+                                .outline()
+                                .small()
+                                .w(px(110.))
+                                .label(editable.kind.clone())
+                                .dropdown_caret(true)
+                                .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
+                                    ["主键索引", "唯一索引", "索引"].into_iter().fold(
+                                        menu,
+                                        |menu, kind| {
+                                            let panel = panel.clone();
+                                            let kind = SharedString::from(kind);
+                                            menu.item(PopupMenuItem::new(kind.clone()).on_click(
+                                                move |_, _, cx| {
+                                                    _ = panel.update(cx, |this, cx| {
+                                                        if let Some(Some(editable)) = this
+                                                            .keys
+                                                            .get_mut(ix)
+                                                            .map(|row| &mut row.editable)
+                                                        {
+                                                            editable.kind = kind.clone();
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                },
+                                            ))
+                                        },
+                                    )
+                                }),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .w(px(110.))
+                        .child(key.source.kind.clone())
+                        .into_any_element()
+                })
+                .child(if let Some(editable) = &key.editable {
+                    let panel = cx.entity().downgrade();
+                    div()
+                        .w(px(100.))
+                        .flex_none()
+                        .h(px(32.))
+                        .flex()
+                        .items_center()
+                        .child(
+                            Button::new(("index-algorithm", ix))
+                                .outline()
+                                .small()
+                                .w(px(100.))
+                                .label(editable.algorithm.clone())
+                                .dropdown_caret(true)
+                                .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
+                                    algorithms.iter().fold(menu, |menu, algorithm| {
+                                        let panel = panel.clone();
+                                        let algorithm = SharedString::from(*algorithm);
+                                        menu.item(PopupMenuItem::new(algorithm.clone()).on_click(
+                                            move |_, _, cx| {
+                                                _ = panel.update(cx, |this, cx| {
+                                                    if let Some(Some(editable)) = this
+                                                        .keys
+                                                        .get_mut(ix)
+                                                        .map(|row| &mut row.editable)
+                                                    {
+                                                        editable.algorithm = algorithm.clone();
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            },
+                                        ))
+                                    })
+                                }),
+                        )
+                        .into_any_element()
+                } else {
+                    div().w(px(100.)).flex_none().into_any_element()
+                })
+                .child(if let Some(editable) = &key.editable {
+                    div()
+                        .h(px(32.))
+                        .flex()
+                        .items_center()
+                        .child(
+                            Combobox::new(&editable.columns)
+                                .small()
+                                .h(px(24.))
+                                .w(px(220.))
+                                .relative()
+                                .top(px(4.))
+                                .placeholder("选择字段")
+                                .search_placeholder("搜索字段")
+                                .menu_max_h(px(240.)),
+                        )
+                        .into_any_element()
+                } else {
                     div()
                         .w(px(220.))
                         .whitespace_nowrap()
                         .overflow_hidden()
                         .text_ellipsis()
-                        .child(key.columns.clone()),
-                )
-                .child(
+                        .child(key.source.columns.clone())
+                        .into_any_element()
+                })
+                .child(if kind == "主键索引" {
+                    let panel = cx.entity().downgrade();
                     div()
-                        .flex_1()
-                        .min_w_0()
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .text_color(muted)
-                        .child(key.detail.clone()),
-                )
+                        .w(px(100.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Checkbox::new(("index-auto-increment", ix))
+                                .checked(key.primary_auto_increment)
+                                .on_click(move |checked: &bool, _, cx| {
+                                    let checked = *checked;
+                                    _ = panel.update(cx, |this, cx| {
+                                        if let Some(key) = this.keys.get_mut(ix) {
+                                            key.primary_auto_increment = checked;
+                                        }
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .child(div().text_sm().child(if key.primary_auto_increment {
+                            "主键自增"
+                        } else {
+                            "非自增"
+                        }))
+                        .into_any_element()
+                } else {
+                    div().w(px(100.)).flex_none().into_any_element()
+                })
         });
         v_flex()
             .size_full()
@@ -409,6 +750,7 @@ impl Render for TableStructure {
                                         h_flex()
                                             .items_center()
                                             .gap_3()
+                                            .pl_3()
                                             .pr_4()
                                             .text_sm()
                                             .text_color(theme.foreground)
@@ -419,12 +761,30 @@ impl Render for TableStructure {
                                             ))
                                             .border_b_1()
                                             .border_color(theme.border)
-                                            .child(div().w(px(36.)).h(px(36.)))
-                                            .child(div().w(px(240.)).child("字段名"))
-                                            .child(div().w(px(220.)).child("字段类型"))
-                                            .child(div().w(px(72.)).child("非空"))
-                                            .child(div().w(px(180.)).child("默认值"))
-                                            .child(div().flex_1().child("字段注释说明")),
+                                            .child(div().w(px(36.)).flex_none().h(px(32.)))
+                                            .child(
+                                                div()
+                                                    .w(px(240.))
+                                                    .flex_none()
+                                                    .pl_2()
+                                                    .child("字段名"),
+                                            )
+                                            .child(div().w(px(220.)).pl_2().child("字段类型"))
+                                            .child(div().w(px(72.)).pl_2().child("非空"))
+                                            .child(div().w(px(180.)).pl_2().child("默认值"))
+                                            .child(div().flex_1().pl_2().child("字段注释说明"))
+                                            .child(
+                                                Button::new("add-table-column")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .disabled(self.loading)
+                                                    .icon(Icon::new(IconName::Plus))
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.add_column(window, cx);
+                                                        },
+                                                    )),
+                                            ),
                                     )
                                     .child(
                                         v_flex()
@@ -445,17 +805,38 @@ impl Render for TableStructure {
                                         .size_full()
                                         .min_h_0()
                                         .child(
-                                            h_flex().h(px(32.)).items_center().px_4().child(
-                                                div().text_sm().child(format!(
-                                                    "索引与约束 · {}",
-                                                    self.keys.len()
-                                                )),
-                                            ),
+                                            h_flex()
+                                                .h(px(32.))
+                                                .items_center()
+                                                .px_4()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .child(format!(
+                                                            "索引与约束 · {}",
+                                                            self.keys.len()
+                                                        ))
+                                                        .flex_1(),
+                                                )
+                                                .child(
+                                                    Button::new("add-table-index")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .disabled(self.loading)
+                                                        .icon(Icon::new(IconName::Plus))
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.add_index(window, cx);
+                                                            },
+                                                        )),
+                                                ),
                                         )
                                         .child(
                                             h_flex()
+                                                .h(px(32.))
                                                 .items_center()
                                                 .gap_3()
+                                                .pl_3()
                                                 .pr_4()
                                                 .text_sm()
                                                 .text_color(theme.foreground)
@@ -465,14 +846,17 @@ impl Render for TableStructure {
                                                     linear_color_stop(BAND_BG, 1.),
                                                 ))
                                                 .border_b_1()
+                                                .border_t_1()
                                                 .border_color(theme.border)
-                                                .child(div().w(px(36.)).h(px(32.)))
+                                                .child(div().w(px(36.)).flex_none().h(px(32.)))
                                                 .child(
                                                     div()
                                                         .w(px(240.))
+                                                        .flex_none()
                                                         .h(px(32.))
                                                         .flex()
                                                         .items_center()
+                                                        .pl_2()
                                                         .child("名称"),
                                                 )
                                                 .child(
@@ -481,7 +865,18 @@ impl Render for TableStructure {
                                                         .h(px(32.))
                                                         .flex()
                                                         .items_center()
+                                                        .pl_2()
                                                         .child("类型"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(100.))
+                                                        .flex_none()
+                                                        .h(px(32.))
+                                                        .flex()
+                                                        .items_center()
+                                                        .pl_2()
+                                                        .child("索引算法"),
                                                 )
                                                 .child(
                                                     div()
@@ -489,15 +884,17 @@ impl Render for TableStructure {
                                                         .h(px(32.))
                                                         .flex()
                                                         .items_center()
+                                                        .pl_2()
                                                         .child("字段"),
                                                 )
                                                 .child(
                                                     div()
-                                                        .flex_1()
+                                                        .w(px(100.))
+                                                        .flex_none()
                                                         .h(px(32.))
                                                         .flex()
                                                         .items_center()
-                                                        .child("详情"),
+                                                        .pl_2(),
                                                 ),
                                         )
                                         .child(
