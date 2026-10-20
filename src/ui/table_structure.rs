@@ -17,10 +17,8 @@ use gpui_kit::*;
 use crate::db::{self, TableColumn, TableKeyRow};
 use crate::models::ConnectionConfig;
 use crate::ui::resize_grip;
-use crate::ui::result_panel::RELOAD_ICON;
 use crate::ui::{
-    check_icon, delete_icon, fk_icon, index_icon, key_icon, plus_icon, star_icon, thin_icon,
-    unique_icon,
+    check_icon, delete_icon, fk_icon, index_icon, key_icon, plus_icon, star_icon, unique_icon,
 };
 
 /// Header fill: one step darker than the interface's main gray.
@@ -222,6 +220,10 @@ impl TableStructure {
             });
         }));
         cx.notify();
+    }
+
+    pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.load(window, cx);
     }
 
     fn editable_column(
@@ -750,40 +752,27 @@ impl Render for TableStructure {
             .bg(theme.background)
             .child(
                 h_flex()
-                    .h(px(32.))
+                    .h(px(34.))
                     .px_3()
                     .gap_2()
                     .border_b_1()
                     .border_color(theme.border)
                     .items_center()
-                    .child(star_icon(muted).with_size(px(16.)))
+                    .child(star_icon().with_size(px(16.)))
                     .child(div().text_base().child(format!("{} · 表结构", self.table)))
                     .child(div().flex_1())
                     .child(
-                        h_flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                Button::new("add-table-column")
-                                    .ghost()
-                                    .with_size(px(24.))
-                                    .p_0()
-                                    .disabled(self.loading)
-                                    .icon(plus_icon(muted))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.add_column(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("table-structure-refresh")
-                                    .ghost()
-                                    .with_size(px(20.))
-                                    .p_0()
-                                    .icon(thin_icon(RELOAD_ICON, muted))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.load(window, cx);
-                                    })),
-                            ),
+                        h_flex().items_center().gap_1().child(
+                            Button::new("add-table-column")
+                                .ghost()
+                                .with_size(px(24.))
+                                .p_0()
+                                .disabled(self.loading)
+                                .icon(plus_icon(muted))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.add_column(window, cx);
+                                })),
+                        ),
                     ),
             )
             .child(
@@ -852,14 +841,14 @@ impl Render for TableStructure {
                                         .min_h_0()
                                         .child(
                                             h_flex()
-                                                .h(px(32.))
+                                                .h(px(34.))
                                                 .items_center()
                                                 .px_4()
                                                 .child(
                                                     h_flex()
                                                         .items_center()
                                                         .gap_2()
-                                                        .child(star_icon(muted).with_size(px(16.)))
+                                                        .child(star_icon().with_size(px(16.)))
                                                         .child(div().text_sm().child(format!(
                                                             "索引与约束 · {}",
                                                             self.keys.len()

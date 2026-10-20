@@ -37,6 +37,7 @@ use crate::ui::table_structure::TableStructure;
 use crate::ui::terminal_panel::{TerminalPanel, TerminalPanelEvent};
 use crate::ui::{
     card, copy_icon, dialog_title, maximize_icon, minimize_icon, resize_grip, selectable_text,
+    thin_icon,
 };
 
 actions!(
@@ -834,6 +835,10 @@ impl Workspace {
             ),
             _ => (0, self.editor.clone().into_any_element()),
         };
+        let selected_structure = match self.main_tab {
+            MainTab::Structure(ix) => self.table_structures.get(ix).cloned(),
+            _ => None,
+        };
         let muted = cx.theme().muted_foreground;
         card(cx)
             .key_context(MAIN_AREA_CONTEXT)
@@ -869,18 +874,40 @@ impl Workspace {
                             .border_b_1()
                             .border_color(cx.theme().border)
                             .child(
-                                Button::new("main-fullscreen")
-                                    .ghost()
-                                    .with_size(px(22.))
-                                    .p_0()
-                                    .icon(if self.main_fullscreen {
-                                        minimize_icon(muted)
-                                    } else {
-                                        maximize_icon(muted)
+                                h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .when_some(selected_structure, |this, structure| {
+                                        this.child(
+                                            Button::new("table-structure-refresh")
+                                                .ghost()
+                                                .with_size(px(22.))
+                                                .p_0()
+                                                .icon(thin_icon(
+                                                    crate::ui::result_panel::RELOAD_ICON,
+                                                    muted,
+                                                ))
+                                                .on_click(cx.listener(move |_, _, window, cx| {
+                                                    structure.update(cx, |panel, cx| {
+                                                        panel.refresh(window, cx);
+                                                    });
+                                                })),
+                                        )
                                     })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_main_fullscreen(cx);
-                                    })),
+                                    .child(
+                                        Button::new("main-fullscreen")
+                                            .ghost()
+                                            .with_size(px(22.))
+                                            .p_0()
+                                            .icon(if self.main_fullscreen {
+                                                minimize_icon(muted)
+                                            } else {
+                                                maximize_icon(muted)
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_main_fullscreen(cx);
+                                            })),
+                                    ),
                             ),
                     ),
             )
