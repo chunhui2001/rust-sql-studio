@@ -931,6 +931,7 @@ impl Render for SqlEditor {
             }))
             .child(
                 h_flex()
+                    .h(px(40.))
                     .px_2()
                     .py_1p5()
                     .gap_1()

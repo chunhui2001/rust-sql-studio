@@ -77,6 +77,11 @@ pub enum ObjectTreeEvent {
         database: SharedString,
         table: SharedString,
     },
+    ShowTableStructure {
+        config: ConnectionConfig,
+        database: SharedString,
+        table: SharedString,
+    },
     /// A database's table list was reloaded.
     TablesRefreshed {
         source: SharedString,
@@ -1206,6 +1211,16 @@ impl ObjectTree {
         }
     }
 
+    fn show_table_structure(&self, item: &TreeItem, cx: &mut Context<Self>) {
+        if let Some((config, database, table)) = self.table_of(item) {
+            cx.emit(ObjectTreeEvent::ShowTableStructure {
+                config,
+                database,
+                table,
+            });
+        }
+    }
+
     /// Adds the connection, saves it and immediately connects to it.
     pub fn add_connection(&mut self, config: ConnectionConfig, cx: &mut Context<Self>) {
         self.next_id += 1;
@@ -1650,8 +1665,14 @@ impl ObjectTree {
         cx: &App,
     ) -> PopupMenu {
         if entry.depth() == 2 {
-            let (open, detail, item) = (this.clone(), this.clone(), entry.item().clone());
+            let (open, detail, structure, item) = (
+                this.clone(),
+                this.clone(),
+                this.clone(),
+                entry.item().clone(),
+            );
             let open_item = item.clone();
+            let structure_item = item.clone();
             return menu
                 .item(PopupMenuItem::new("打开表").icon(IconName::Table).on_click(
                     move |_, _, cx| {
@@ -1663,6 +1684,15 @@ impl ObjectTree {
                         .icon(IconName::Info)
                         .on_click(move |_, _, cx| {
                             _ = detail.update(cx, |tree, cx| tree.show_table_detail(&item, cx));
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("表结构")
+                        .icon(IconName::List)
+                        .on_click(move |_, _, cx| {
+                            _ = structure.update(cx, |tree, cx| {
+                                tree.show_table_structure(&structure_item, cx)
+                            });
                         }),
                 );
         }
@@ -2411,6 +2441,7 @@ mod tests {
         TableColumn {
             name: name.into(),
             data_type: String::new(),
+            comment: String::new(),
             primary_key: false,
             auto_increment: false,
             unique: false,

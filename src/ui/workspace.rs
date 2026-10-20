@@ -32,6 +32,7 @@ use crate::ui::row_editor::{edited_cell, original_text};
 use crate::ui::saved_sql_panel::{SavedSqlEvent, SavedSqlPanel};
 use crate::ui::sql_editor::{RunScope, SqlEditor, SqlEditorEvent};
 use crate::ui::table_list::{TableList, TableListEvent};
+use crate::ui::table_structure::{TableStructure, TableStructureEvent};
 use crate::ui::terminal_panel::{TerminalPanel, TerminalPanelEvent};
 use crate::ui::dialog_center::DialogCentering;
 use crate::ui::{card, copy_icon, dialog_title, resize_grip, selectable_text};
@@ -93,6 +94,7 @@ pub struct Workspace {
     terminal_open: bool,
     /// Table lists opened beside the SQL editor, one tab per database.
     table_lists: Vec<(Entity<TableList>, Subscription)>,
+    table_structures: Vec<(Entity<TableStructure>, Subscription)>,
     /// Which tab fills the main area.
     main_tab: MainTab,
     active_connection: Option<String>,
@@ -318,6 +320,17 @@ impl Workspace {
                         database,
                         table,
                     } => this.show_ddl(config.clone(), database.clone(), table.clone(), window, cx),
+                    ObjectTreeEvent::ShowTableStructure {
+                        config,
+                        database,
+                        table,
+                    } => this.open_table_structure(
+                        config.clone(),
+                        database.clone(),
+                        table.clone(),
+                        window,
+                        cx,
+                    ),
                     ObjectTreeEvent::TablesRefreshed {
                         source,
                         database,
@@ -414,6 +427,7 @@ impl Workspace {
             }),
             terminal_open: false,
             table_lists: Vec::new(),
+            table_structures: Vec::new(),
             main_tab: MainTab::Editor,
             active_connection: None,
             selected_database: None,
@@ -648,6 +662,10 @@ impl Workspace {
         self.editor.read(cx).is_editor_fullscreen()
             || self.results.read(cx).is_table_fullscreen()
             || self.terminal.read(cx).is_fullscreen()
+            || self
+                .table_structures
+                .iter()
+                .any(|(panel, _)| panel.read(cx).is_fullscreen())
     }
 
     fn exit_all_panel_fullscreen(&mut self, cx: &mut Context<Self>) {
@@ -657,6 +675,9 @@ impl Workspace {
             .update(cx, |results, cx| results.exit_table_fullscreen(cx));
         self.terminal
             .update(cx, |term, cx| term.exit_fullscreen(cx));
+        for (panel, _) in &self.table_structures {
+            panel.update(cx, |panel, cx| panel.exit_fullscreen(cx));
+        }
     }
 
     /// Cancels an active drag and lets other Escape handlers run when none is active.
@@ -721,6 +742,10 @@ impl Workspace {
             self.terminal_open = false;
         } else if self.editor.read(cx).is_editor_fullscreen()
             || self.results.read(cx).is_table_fullscreen()
+            || self
+                .table_structures
+                .iter()
+                .any(|(panel, _)| panel.read(cx).is_fullscreen())
         {
             self.editor
                 .update(cx, |editor, cx| editor.exit_editor_fullscreen(cx));
@@ -742,6 +767,12 @@ impl Workspace {
         if tab != MainTab::Editor {
             self.editor
                 .update(cx, |editor, cx| editor.exit_editor_fullscreen(cx));
+        }
+        if let MainTab::Structure(ix) = self.main_tab
+            && self.main_tab != tab
+            && let Some((panel, _)) = self.table_structures.get(ix)
+        {
+            panel.update(cx, |panel, cx| panel.exit_fullscreen(cx));
         }
         self.main_tab = tab;
         cx.notify();
@@ -765,10 +796,29 @@ impl Workspace {
                 ),
             );
         }
+        for (ix, (structure, _)) in self.table_structures.iter().enumerate() {
+            let table = structure.read(cx).table().clone();
+            tabs.push(
+                Tab::new().label(format!("结构 · {table}")).suffix(
+                    Button::new(("close-table-structure", ix))
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(IconName::Close))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.close_table_structure(ix, cx);
+                        })),
+                ),
+            );
+        }
         let (selected, content) = match self.main_tab {
             MainTab::Tables(ix) if ix < self.table_lists.len() => {
                 (ix + 1, self.table_lists[ix].0.clone().into_any_element())
             }
+            MainTab::Structure(ix) if ix < self.table_structures.len() => (
+                self.table_lists.len() + ix + 1,
+                self.table_structures[ix].0.clone().into_any_element(),
+            ),
             _ => (0, self.editor.clone().into_any_element()),
         };
         card(cx)
@@ -779,9 +829,12 @@ impl Workspace {
                     .selected_index(selected)
                     .children(tabs)
                     .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                        let tab = match *ix {
-                            0 => MainTab::Editor,
-                            ix => MainTab::Tables(ix - 1),
+                        let tab = if *ix == 0 {
+                            MainTab::Editor
+                        } else if *ix <= this.table_lists.len() {
+                            MainTab::Tables(ix - 1)
+                        } else {
+                            MainTab::Structure(ix - this.table_lists.len() - 1)
                         };
                         this.set_main_tab(tab, cx);
                     })),
@@ -795,6 +848,65 @@ impl Workspace {
             let list = list.read(cx);
             list.source() == source && list.database() == database
         })
+    }
+
+    fn open_table_structure(
+        &mut self,
+        config: ConnectionConfig,
+        database: SharedString,
+        table: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ix) = self
+            .table_structures
+            .iter()
+            .position(|(panel, _)| panel.read(cx).matches(&config.name, &database, &table))
+        {
+            self.set_main_tab(MainTab::Structure(ix), cx);
+            return;
+        }
+        let panel = cx.new(|cx| TableStructure::new(config, database, table, window, cx));
+        let subscription = cx.subscribe_in(
+            &panel,
+            window,
+            |this, panel, event: &TableStructureEvent, _, cx| {
+                if matches!(event, TableStructureEvent::ToggleFullscreen)
+                    && panel.read(cx).is_fullscreen()
+                {
+                    this.editor
+                        .update(cx, |editor, cx| editor.exit_editor_fullscreen(cx));
+                    this.results
+                        .update(cx, |results, cx| results.exit_table_fullscreen(cx));
+                    this.terminal
+                        .update(cx, |terminal, cx| terminal.exit_fullscreen(cx));
+                }
+                cx.notify();
+            },
+        );
+        self.table_structures.push((panel, subscription));
+        self.set_main_tab(MainTab::Structure(self.table_structures.len() - 1), cx);
+    }
+
+    fn close_table_structure(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix >= self.table_structures.len() {
+            return;
+        }
+        drop(self.table_structures.remove(ix));
+        let tab = match self.main_tab {
+            MainTab::Structure(shown) if shown > ix => MainTab::Structure(shown - 1),
+            MainTab::Structure(shown) if shown == ix => {
+                if ix > 0 {
+                    MainTab::Structure(ix - 1)
+                } else if !self.table_lists.is_empty() {
+                    MainTab::Tables(self.table_lists.len() - 1)
+                } else {
+                    MainTab::Editor
+                }
+            }
+            tab => tab,
+        };
+        self.set_main_tab(tab, cx);
     }
 
     /// Shows the tables of `database` in their tab, opening one if the database has none yet.
@@ -1059,7 +1171,15 @@ impl Workspace {
                     .update(cx, |saved, cx| saved.open_save_dialog(sql, window, cx));
             }
             SqlEditorEvent::ToggleFullscreen => {
-                if self.editor.read(cx).is_editor_fullscreen() {
+                if self.editor.read(cx).is_editor_fullscreen()
+                    || matches!(
+                        self.main_tab,
+                        MainTab::Structure(ix)
+                            if self.table_structures
+                                .get(ix)
+                                .is_some_and(|(panel, _)| panel.read(cx).is_fullscreen())
+                    )
+                {
                     self.results
                         .update(cx, |results, cx| results.exit_table_fullscreen(cx));
                     self.terminal
@@ -1840,7 +1960,15 @@ impl Render for Workspace {
             .text_color(theme.foreground)
             .child(self.render_header(cx))
             .child(div().flex_1().min_h_0().px_4().pb_2().child(
-                if self.editor.read(cx).is_editor_fullscreen() {
+                if self.editor.read(cx).is_editor_fullscreen()
+                    || matches!(
+                        self.main_tab,
+                        MainTab::Structure(ix)
+                            if self.table_structures
+                                .get(ix)
+                                .is_some_and(|(panel, _)| panel.read(cx).is_fullscreen())
+                    )
+                {
                     div()
                         .size_full()
                         .min_h_0()
@@ -1925,6 +2053,8 @@ enum MainTab {
     Editor,
     /// The table list at this index of `Workspace::table_lists`.
     Tables(usize),
+    /// The table-structure editor at this index of `Workspace::table_structures`.
+    Structure(usize),
 }
 
 fn parse_panel_layout(value: &str) -> Option<(bool, bool, bool)> {

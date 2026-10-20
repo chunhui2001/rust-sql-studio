@@ -14,6 +14,7 @@ pub mod sql_editor;
 pub mod statement_gutter;
 pub mod table_drag;
 pub mod table_list;
+pub mod table_structure;
 pub mod terminal_panel;
 pub mod theme;
 pub mod workspace;
