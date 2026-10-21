@@ -2499,12 +2499,15 @@ impl Render for TableStructure {
                 h_flex()
                     .h(px(36.))
                     .flex_none()
+                    .relative()
+                    .overflow_hidden()
                     .px_2()
                     .gap_1()
                     .items_center()
                     .border_t_1()
                     .border_color(theme.border)
                     .bg(theme.background)
+                    .child(diagonal_grid_background())
                     .when(self.loading, |this| {
                         this.child(
                             selectable_text("table-loading-columns", "正在读取字段结构…")
@@ -2515,31 +2518,35 @@ impl Render for TableStructure {
                     .child(div().flex_1())
                     .when(!self.ddl_open, |this| {
                         this.child(
-                            Button::new("structure-cancel")
-                                .outline()
-                                .small()
-                                .label("取消")
-                                .disabled(self.loading || !has_changes)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    // Discard every pending change and reload
-                                    // the structure from the database.
-                                    this.load(window, cx);
-                                })),
+                            div().bg(theme.background).child(
+                                Button::new("structure-cancel")
+                                    .outline()
+                                    .small()
+                                    .label("取消")
+                                    .disabled(self.loading || !has_changes)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        // Discard every pending change and reload
+                                        // the structure from the database.
+                                        this.load(window, cx);
+                                    })),
+                            ),
                         )
                         .child(
-                            Button::new("structure-apply")
-                                .primary()
-                                .small()
-                                .label("应用")
-                                .disabled(self.loading || !has_changes)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    let sql = this.generate_ddl_sql(cx);
-                                    this.ddl_open = true;
-                                    this.ddl_editor.update(cx, |editor, cx| {
-                                        editor.set_value(sql, window, cx);
-                                    });
-                                    cx.notify();
-                                })),
+                            div().bg(theme.background).child(
+                                Button::new("structure-apply")
+                                    .primary()
+                                    .small()
+                                    .label("应用")
+                                    .disabled(self.loading || !has_changes)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let sql = this.generate_ddl_sql(cx);
+                                        this.ddl_open = true;
+                                        this.ddl_editor.update(cx, |editor, cx| {
+                                            editor.set_value(sql, window, cx);
+                                        });
+                                        cx.notify();
+                                    })),
+                            ),
                         )
                     })
                     .when(self.ddl_open, |this| {
@@ -2557,4 +2564,34 @@ impl Render for TableStructure {
                     }),
             )
     }
+}
+
+fn diagonal_grid_background() -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        |bounds, (), window, _| {
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                let spacing = px(10.);
+                let thickness = px(1.);
+                let start = bounds.left() - bounds.size.height;
+                let mut x = start;
+                while x < bounds.right() {
+                    let mut path = PathBuilder::fill();
+                    path.move_to(point(x, bounds.bottom()));
+                    path.line_to(point(x + bounds.size.height, bounds.top()));
+                    path.line_to(point(x + bounds.size.height - thickness, bounds.top()));
+                    path.line_to(point(x - thickness, bounds.bottom()));
+                    path.close();
+                    if let Some(path) = path.build().ok() {
+                        window.paint_path(path, rgb(0xE5E5E5));
+                    }
+                    x += spacing;
+                }
+            });
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
 }
