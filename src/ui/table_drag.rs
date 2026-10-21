@@ -1,8 +1,9 @@
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex};
+use gpui_kit::component::{h_flex, ActiveTheme as _, Icon, Sizable as _};
 use gpui_kit::*;
 
 use crate::models::ConnectionConfig;
+use crate::ui::grip_icon;
 
 /// A table being dragged from the data source tree onto the SQL editor.
 #[derive(Clone)]
@@ -67,6 +68,52 @@ impl Render for TableDragPreview {
                     .text_color(theme.muted_foreground),
             )
             .child(self.table.clone())
+    }
+}
+
+/// A row of a table-structure table being dragged by its grip handle to a
+/// new position. `keys` tells the index/constraint table's rows apart from
+/// the fields table's, so a drop only lands in its own table.
+#[derive(Clone)]
+pub struct DraggedStructureRow {
+    pub keys: bool,
+    pub row: usize,
+    pub label: SharedString,
+}
+
+impl DraggedStructureRow {
+    pub fn preview(
+        &self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Entity<StructureRowDragPreview> {
+        let label = self.label.clone();
+        cx.new(|_| StructureRowDragPreview { label })
+    }
+}
+
+/// The chip that follows the cursor while reordering a structure row.
+pub struct StructureRowDragPreview {
+    label: SharedString,
+}
+
+impl Render for StructureRowDragPreview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        h_flex()
+            .gap_1p5()
+            .px_2()
+            .py_1()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .shadow_md()
+            .text_sm()
+            .text_color(theme.popover_foreground)
+            .child(grip_icon(theme.muted_foreground).with_size(px(12.)))
+            .child(self.label.clone())
     }
 }
 

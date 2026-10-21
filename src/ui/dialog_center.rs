@@ -58,6 +58,15 @@ impl DialogCentering {
         if self.has_measured() { 1. } else { 0. }
     }
 
+    /// Forgets the frozen center and the measured edges, so the next
+    /// frames re-measure and re-center like a freshly opened dialog.
+    /// Needed after a temporary geometry (e.g. fullscreen) overwrote the
+    /// probe edges: otherwise a lost freeze would be recomputed from the
+    /// stale, oversized height and wrongly re-frozen near the top.
+    pub fn reset(&self) {
+        self.0.set(DialogCenterState::default());
+    }
+
     pub fn margin_top(&self, window: &Window) -> Pixels {
         let mut state = self.0.get();
         let viewport_h = window.viewport_size().height;

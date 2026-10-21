@@ -55,6 +55,10 @@ actions!(
 /// fullscreen from anywhere inside it (tab bar, editor, structure, tables).
 pub const MAIN_AREA_CONTEXT: &str = "MainArea";
 
+/// Workspace header height: `py_3` above and below a 32px content row.
+/// Fullscreen dialogs align their top edge to the panels below it.
+pub const HEADER_HEIGHT: Pixels = px(56.);
+
 const SIDEBAR_WIDTH: f32 = 280.;
 const RESULTS_HEIGHT: f32 = 220.;
 const TERMINAL_HEIGHT: f32 = 160.;
@@ -1848,6 +1852,7 @@ impl Workspace {
                 }))
         });
 
+        // Total height is HEADER_HEIGHT (py_3 x2 + 32px row); keep in sync.
         h_flex()
             .justify_between()
             .px_4()

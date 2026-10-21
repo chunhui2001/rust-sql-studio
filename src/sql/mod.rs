@@ -1,3 +1,4 @@
+pub mod alter;
 pub mod dialect;
 pub mod filter_sql;
 pub mod formatter;

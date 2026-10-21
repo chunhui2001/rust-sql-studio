@@ -40,6 +40,8 @@ pub struct RowDetails {
     feedback: Option<SaveFeedback>,
     /// When true, show the full error under the status tag.
     feedback_expanded: bool,
+    /// When true, the hosting dialog is enlarged to fill the window.
+    fullscreen: bool,
     _filter_subscription: Subscription,
     /// Refresh focus background when a value field focuses/blurs.
     _input_subscriptions: Vec<Subscription>,
@@ -160,6 +162,7 @@ impl RowDetails {
             filter,
             feedback: None,
             feedback_expanded: false,
+            fullscreen: false,
             _filter_subscription: subscription,
             _input_subscriptions: input_subscriptions,
         }
@@ -179,6 +182,15 @@ impl RowDetails {
 
     pub fn toggle_feedback_expanded(&mut self, cx: &mut Context<Self>) {
         self.feedback_expanded = !self.feedback_expanded;
+        cx.notify();
+    }
+
+    pub fn fullscreen(&self) -> bool {
+        self.fullscreen
+    }
+
+    pub fn toggle_fullscreen(&mut self, cx: &mut Context<Self>) {
+        self.fullscreen = !self.fullscreen;
         cx.notify();
     }
 
@@ -390,7 +402,9 @@ impl Render for RowDetails {
                 v_flex()
                     .id("row-details-list")
                     .w_full()
-                    .max_h(px(420.))
+                    // Fullscreen dialogs let the list fill the window
+                    // (the dialog itself caps the total height).
+                    .max_h(if self.fullscreen { px(100_000.) } else { px(420.) })
                     .overflow_y_scroll()
                     .border_1()
                     .border_color(border)

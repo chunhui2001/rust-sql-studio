@@ -30,11 +30,12 @@ use crate::ui::dialog_center::DialogCentering;
 use crate::ui::history_panel::HistoryPanel;
 use crate::ui::result_grid::{ColumnFilter, ResultGrid, SaveCellEdit};
 use crate::ui::row_details::RowDetails;
+use crate::ui::workspace::HEADER_HEIGHT;
 use crate::ui::saved_sql_panel::SavedSqlPanel;
 use crate::ui::{
-    card, copy_icon, dialog_title, key_icon, maximize_icon, minimize_icon, one_line, plus_icon,
-    resize_grip, selectable_flash_text, selectable_highlighted_text, selectable_text, thin_icon,
-    unique_icon,
+    card, copy_icon, dialog_title, enlarge_icon, key_icon, maximize_icon, minimize_icon, one_line,
+    plus_icon, resize_grip, selectable_flash_text, selectable_highlighted_text, selectable_text,
+    shrink_icon, thin_icon, unique_icon,
 };
 
 /// Lucide Eye, stroke-width 1 — 「查看」菜单项.
@@ -717,21 +718,78 @@ impl ResultPanel {
         });
         let panel = cx.entity().downgrade();
         let centering = DialogCentering::default();
+        let fullscreen_was = std::rc::Rc::new(std::cell::Cell::new(false));
         window.open_dialog(cx, move |dialog, window, cx| {
             let state = details.read(cx);
             let expanded = state.feedback_expanded();
+            let fullscreen = state.fullscreen();
+            if fullscreen_was.get() && !fullscreen {
+                // Leaving fullscreen: the probes measured fullscreen
+                // geometry; forget it so the dialog re-centers below.
+                centering.reset();
+            }
+            fullscreen_was.set(fullscreen);
             let feedback = state
                 .feedback()
                 .map(|feedback| (feedback.message.clone(), cx.theme().danger));
             let save_details = details.clone();
             let tag_details = details.clone();
+            let details_for_fullscreen = details.clone();
             let panel_save = panel.clone();
             let source = source.clone();
+            let muted = cx.theme().muted_foreground;
+            // Fullscreen geometry mirrors the row-details dialog: frame
+            // corners land on the panels area below the workspace header.
+            let dialog = if fullscreen {
+                dialog.h(window.viewport_size().height - HEADER_HEIGHT - px(8.))
+            } else {
+                dialog
+            };
             dialog
                 .pt_0()
-                .title(centering.title(dialog_title("新建行", cx)))
-                .w(px(600.))
-                .margin_top(centering.margin_top(window))
+                .close_button(false)
+                .title(centering.title(
+                    div()
+                        .relative()
+                        .child(dialog_title("新建行", cx))
+                        // Top-right corner (the built-in close button is
+                        // disabled above); strip centers it vertically.
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .right(px(-8.))
+                                .flex()
+                                .items_center()
+                                .child(
+                                    Button::new("create-row-fullscreen")
+                                        .ghost()
+                                        .with_size(px(24.))
+                                        .p_0()
+                                        .icon(if fullscreen {
+                                            shrink_icon(muted)
+                                        } else {
+                                            enlarge_icon(muted)
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            _ = details_for_fullscreen.update(cx, |details, cx| {
+                                                details.toggle_fullscreen(cx);
+                                            });
+                                        }),
+                                ),
+                        ),
+                ))
+                .w(if fullscreen {
+                    window.viewport_size().width
+                } else {
+                    px(600.)
+                })
+                .margin_top(if fullscreen {
+                    HEADER_HEIGHT
+                } else {
+                    centering.margin_top(window)
+                })
                 .opacity(centering.reveal_opacity())
                 .child(details.clone())
                 .footer(
@@ -745,6 +803,12 @@ impl ResultPanel {
                                 .gap_2()
                                 .items_center()
                                 .justify_end()
+                                .child(
+                                    Button::new("cancel-create-row")
+                                        .outline()
+                                        .label("取消")
+                                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                                )
                                 .children(feedback.as_ref().map(|_| {
                                     let tip = if expanded {
                                         "点击收起详情"
@@ -781,12 +845,6 @@ impl ResultPanel {
                                         })
                                 }))
                                 .child(div().flex_1())
-                                .child(
-                                    Button::new("cancel-create-row")
-                                        .outline()
-                                        .label("取消")
-                                        .on_click(|_, window, cx| window.close_dialog(cx)),
-                                )
                                 .child(
                                     Button::new("save-create-row")
                                         .primary()
@@ -883,25 +941,89 @@ impl ResultPanel {
             cx.new(|cx| RowDetails::new(columns, values, &primary_key, &unique, window, cx));
         let panel = cx.entity().downgrade();
         let centering = DialogCentering::default();
+        let fullscreen_was = std::rc::Rc::new(std::cell::Cell::new(false));
         window.open_dialog(cx, move |dialog, window, cx| {
             let details_for_save = details.clone();
             let details_for_delete = details.clone();
             let details_for_tag = details.clone();
+            let details_for_fullscreen = details.clone();
             let panel_save = panel.clone();
             let panel_delete = panel.clone();
             let original_for_save = original_row.clone();
             let original_for_delete = original_row.clone();
             let state = details.read(cx);
             let expanded = state.feedback_expanded();
+            let fullscreen = state.fullscreen();
+            if fullscreen_was.get() && !fullscreen {
+                // Leaving fullscreen: the probes measured fullscreen
+                // geometry; forget it so the dialog re-centers below.
+                centering.reset();
+            }
+            fullscreen_was.set(fullscreen);
             let feedback = state
                 .feedback()
                 .map(|f| (f.message.clone(), cx.theme().danger));
+            // Fullscreen: fix the surface height so the frame's corners
+            // land on the panels area below the workspace header (top at
+            // the header's bottom edge, bottom 8px above the window edge,
+            // matching the content area's px_4 / pb_2 insets horizontally).
+            let dialog = if fullscreen {
+                dialog.h(window.viewport_size().height - HEADER_HEIGHT - px(8.))
+            } else {
+                dialog
+            };
+            let muted = cx.theme().muted_foreground;
             dialog
                 .pt_0()
+                .close_button(false)
                 // No overflow_hidden: absolute detail hangs below the footer out of flow.
-                .title(centering.title(dialog_title("行详情", cx)))
-                .w(px(600.))
-                .margin_top(centering.margin_top(window))
+                .title(centering.title(
+                    div()
+                        .relative()
+                        .child(dialog_title("行详情", cx))
+                        // Top-right corner, where the built-in close
+                        // button used to sit (now disabled above). The
+                        // strip stretches over the title bar's full
+                        // height so the button centers vertically; its
+                        // -8 right offset compensates the title area's
+                        // 16px side padding, landing the button 8px
+                        // from the dialog's right edge like the old X.
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .right(px(-8.))
+                                .flex()
+                                .items_center()
+                                .child(
+                                    Button::new("row-details-fullscreen")
+                                        .ghost()
+                                        .with_size(px(24.))
+                                        .p_0()
+                                        .icon(if fullscreen {
+                                            shrink_icon(muted)
+                                        } else {
+                                            enlarge_icon(muted)
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            _ = details_for_fullscreen.update(cx, |details, cx| {
+                                                details.toggle_fullscreen(cx);
+                                            });
+                                        }),
+                                ),
+                        ),
+                ))
+                .w(if fullscreen {
+                    window.viewport_size().width
+                } else {
+                    px(600.)
+                })
+                .margin_top(if fullscreen {
+                    HEADER_HEIGHT
+                } else {
+                    centering.margin_top(window)
+                })
                 .opacity(centering.reveal_opacity())
                 .child(details.clone())
                 .footer(
@@ -915,6 +1037,14 @@ impl ResultPanel {
                                 .gap_2()
                                 .items_center()
                                 .justify_end()
+                                .child(
+                                    Button::new("close-row-details")
+                                        .outline()
+                                        .label("关闭")
+                                        .on_click(move |_, window, cx| {
+                                            window.close_dialog(cx);
+                                        }),
+                                )
                                 .children(feedback.as_ref().map(|_| {
                                     let tip = if expanded {
                                         "点击收起详情"

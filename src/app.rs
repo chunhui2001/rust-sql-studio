@@ -13,6 +13,9 @@ use crate::ui::result_panel::{
 use crate::ui::sql_editor::{
     RunStatement, SaveSql, ToggleComment, KEY_CONTEXT as SQL_EDITOR_CONTEXT,
 };
+use crate::ui::table_structure::{
+    CloseDdlPanel, FocusCellDown, FocusCellUp, STRUCTURE_INPUT_CONTEXT,
+};
 use crate::ui::terminal_panel::{ToggleTerminalFullscreen, KEY_CONTEXT as TERMINAL_CONTEXT};
 use crate::ui::workspace::{
     CancelActiveDrag, ToggleDetailPanel, ToggleMainFullscreen, ToggleSidebar, ToggleTerminal,
@@ -49,6 +52,12 @@ pub fn init(cx: &mut App) {
         theme.button_primary = hsla(0., 0., 0.22, 1.);
         theme.button_primary_hover = hsla(0., 0., 0.28, 1.);
         theme.button_primary_active = hsla(0., 0., 0.16, 1.);
+        // Line-number gutter fill of code editors (same gray as the SQL
+        // editor's own gutter); only the pending-SQL overlay shows kit line
+        // numbers, so this is effectively scoped to it.
+        std::sync::Arc::make_mut(&mut theme.highlight_theme)
+            .style
+            .editor_gutter_background = Some(crate::ui::theme::gutter_background());
     });
 
     cx.bind_keys([
@@ -74,6 +83,10 @@ pub fn init(cx: &mut App) {
         // cycles header filter inputs even when the operator dropdown has focus.
         KeyBinding::new("tab", IndentInline, Some(FILTER_CONTEXT)),
         KeyBinding::new("shift-tab", OutdentInline, Some(FILTER_CONTEXT)),
+        // In a table-structure cell input, Up/Down move focus between rows
+        // instead of the single-line input's caret movement.
+        KeyBinding::new("up", FocusCellUp, Some(STRUCTURE_INPUT_CONTEXT)),
+        KeyBinding::new("down", FocusCellDown, Some(STRUCTURE_INPUT_CONTEXT)),
         KeyBinding::new(
             "shift-escape",
             ToggleTableFullscreen,
@@ -97,6 +110,9 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("secondary-j", ToggleTerminal, None),
         // Only acts while a drag is active; otherwise other Escape handlers still run.
         KeyBinding::new("escape", CancelActiveDrag, None),
+        // Only acts while the table-structure pending-SQL overlay is open;
+        // its handler propagates otherwise.
+        KeyBinding::new("escape", CloseDdlPanel, None),
     ]);
 
     cx.on_action(|_: &About, cx| {
