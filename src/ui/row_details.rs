@@ -404,7 +404,11 @@ impl Render for RowDetails {
                     .w_full()
                     // Fullscreen dialogs let the list fill the window
                     // (the dialog itself caps the total height).
-                    .max_h(if self.fullscreen { px(100_000.) } else { px(420.) })
+                    .max_h(if self.fullscreen {
+                        px(100_000.)
+                    } else {
+                        px(420.)
+                    })
                     .overflow_y_scroll()
                     .border_1()
                     .border_color(border)
@@ -430,7 +434,7 @@ impl Render for RowDetails {
                                     .px_3()
                                     .border_r_1()
                                     .border_color(border)
-                                    .child("字段名"),
+                                    .child(selectable_text("rd-header-name", "字段名").text_sm()),
                             )
                             .child(
                                 div()
@@ -439,20 +443,15 @@ impl Render for RowDetails {
                                     .flex()
                                     .items_center()
                                     .px_2()
-                                    .child("字段值"),
+                                    .child(selectable_text("rd-header-value", "字段值").text_sm()),
                             )
                             .child(div().w(px(76.)).flex_none()),
                     )
                     .children(rows)
                     .when(empty, |this| {
-                        this.child(
-                            div()
-                                .px_3()
-                                .py_4()
-                                .text_sm()
-                                .text_color(muted)
-                                .child("没有匹配的字段"),
-                        )
+                        this.child(div().px_3().py_4().text_sm().text_color(muted).child(
+                            selectable_text("rd-no-matching-fields", "没有匹配的字段").text_sm(),
+                        ))
                     }),
             )
     }

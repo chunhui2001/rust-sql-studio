@@ -298,30 +298,29 @@ impl Render for SavedSqlPanel {
                                 .gap_2()
                                 .text_sm()
                                 .child(
-                                    div()
-                                        .flex_none()
-                                        .max_w(relative(0.5))
-                                        .truncate()
-                                        .font_semibold()
-                                        .text_color(foreground)
-                                        .child(entry.name.clone()),
+                                    div().flex_none().max_w(relative(0.5)).truncate().child(
+                                        selectable_text(("saved-sql-name", ix), &entry.name)
+                                            .text_sm()
+                                            .font_semibold()
+                                            .text_color(foreground),
+                                    ),
                                 )
                                 .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
+                                    div().flex_1().min_w_0().truncate().child(
+                                        selectable_text(
+                                            ("saved-sql-sql", ix),
+                                            &one_line(&entry.sql),
+                                        )
+                                        .text_sm()
                                         .font_family(mono.clone())
-                                        .text_color(muted)
-                                        .child(one_line(&entry.sql)),
+                                        .text_color(muted),
+                                    ),
                                 ),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(format!("保存于 {}", entry.updated_at)),
-                        ),
+                        .child(div().text_xs().text_color(muted).child(selectable_text(
+                            ("saved-sql-date", ix),
+                            &format!("保存于 {}", entry.updated_at),
+                        ))),
                 )
                 .child(
                     h_flex()

@@ -30,8 +30,8 @@ use crate::ui::dialog_center::DialogCentering;
 use crate::ui::history_panel::HistoryPanel;
 use crate::ui::result_grid::{ColumnFilter, ResultGrid, SaveCellEdit};
 use crate::ui::row_details::RowDetails;
-use crate::ui::workspace::HEADER_HEIGHT;
 use crate::ui::saved_sql_panel::SavedSqlPanel;
+use crate::ui::workspace::HEADER_HEIGHT;
 use crate::ui::{
     card, copy_icon, dialog_title, enlarge_icon, key_icon, maximize_icon, minimize_icon, one_line,
     plus_icon, resize_grip, selectable_flash_text, selectable_highlighted_text, selectable_text,
@@ -604,9 +604,11 @@ impl ResultPanel {
         let soft = |label: SharedString| {
             PopupMenuItem::element(move |_, cx| {
                 div()
-                    .text_sm()
-                    .text_color(cx.theme().foreground)
-                    .child(label.clone())
+                    .child(
+                        selectable_text(label.clone(), &label)
+                            .text_sm()
+                            .text_color(cx.theme().foreground),
+                    )
             })
         };
         let icon_color = cx.theme().foreground;
@@ -748,38 +750,43 @@ impl ResultPanel {
             dialog
                 .pt_0()
                 .close_button(false)
-                .title(centering.title(
-                    div()
-                        .relative()
-                        .child(dialog_title("新建行", cx))
-                        // Top-right corner (the built-in close button is
-                        // disabled above); strip centers it vertically.
-                        .child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .bottom_0()
-                                .right(px(-8.))
-                                .flex()
-                                .items_center()
-                                .child(
-                                    Button::new("create-row-fullscreen")
-                                        .ghost()
-                                        .with_size(px(24.))
-                                        .p_0()
-                                        .icon(if fullscreen {
-                                            shrink_icon(muted)
-                                        } else {
-                                            enlarge_icon(muted)
-                                        })
-                                        .on_click(move |_, _, cx| {
-                                            _ = details_for_fullscreen.update(cx, |details, cx| {
-                                                details.toggle_fullscreen(cx);
-                                            });
-                                        }),
-                                ),
-                        ),
-                ))
+                .title(
+                    centering.title(
+                        div()
+                            .relative()
+                            .child(dialog_title("新建行", cx))
+                            // Top-right corner (the built-in close button is
+                            // disabled above); strip centers it vertically.
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .right(px(-8.))
+                                    .flex()
+                                    .items_center()
+                                    .child(
+                                        Button::new("create-row-fullscreen")
+                                            .ghost()
+                                            .with_size(px(24.))
+                                            .p_0()
+                                            .icon(if fullscreen {
+                                                shrink_icon(muted)
+                                            } else {
+                                                enlarge_icon(muted)
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                _ = details_for_fullscreen.update(
+                                                    cx,
+                                                    |details, cx| {
+                                                        details.toggle_fullscreen(cx);
+                                                    },
+                                                );
+                                            }),
+                                    ),
+                            ),
+                    ),
+                )
                 .w(if fullscreen {
                     window.viewport_size().width
                 } else {
@@ -829,10 +836,14 @@ impl ResultPanel {
                                                         .text_color(danger),
                                                 )
                                                 .child(
-                                                    div()
+                                                    div().child(
+                                                        selectable_text(
+                                                            "create-row-failure-label",
+                                                            "新建失败",
+                                                        )
                                                         .text_sm()
-                                                        .text_color(danger)
-                                                        .child("新建失败"),
+                                                        .text_color(danger),
+                                                    ),
                                                 ),
                                         )
                                         .on_click(move |_, _, cx| {
@@ -889,12 +900,12 @@ impl ResultPanel {
                                     .rounded_b(cx.theme().radius_lg)
                                     .occlude()
                                     .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_sm()
-                                            .text_color(color)
-                                            .child(message),
+                                        div().flex_1().min_w_0().text_sm().text_color(color).child(
+                                            selectable_text(
+                                                "create-row-feedback-message",
+                                                &message,
+                                            ),
+                                        ),
                                     )
                             }))
                         }),
@@ -977,43 +988,48 @@ impl ResultPanel {
                 .pt_0()
                 .close_button(false)
                 // No overflow_hidden: absolute detail hangs below the footer out of flow.
-                .title(centering.title(
-                    div()
-                        .relative()
-                        .child(dialog_title("行详情", cx))
-                        // Top-right corner, where the built-in close
-                        // button used to sit (now disabled above). The
-                        // strip stretches over the title bar's full
-                        // height so the button centers vertically; its
-                        // -8 right offset compensates the title area's
-                        // 16px side padding, landing the button 8px
-                        // from the dialog's right edge like the old X.
-                        .child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .bottom_0()
-                                .right(px(-8.))
-                                .flex()
-                                .items_center()
-                                .child(
-                                    Button::new("row-details-fullscreen")
-                                        .ghost()
-                                        .with_size(px(24.))
-                                        .p_0()
-                                        .icon(if fullscreen {
-                                            shrink_icon(muted)
-                                        } else {
-                                            enlarge_icon(muted)
-                                        })
-                                        .on_click(move |_, _, cx| {
-                                            _ = details_for_fullscreen.update(cx, |details, cx| {
-                                                details.toggle_fullscreen(cx);
-                                            });
-                                        }),
-                                ),
-                        ),
-                ))
+                .title(
+                    centering.title(
+                        div()
+                            .relative()
+                            .child(dialog_title("行详情", cx))
+                            // Top-right corner, where the built-in close
+                            // button used to sit (now disabled above). The
+                            // strip stretches over the title bar's full
+                            // height so the button centers vertically; its
+                            // -8 right offset compensates the title area's
+                            // 16px side padding, landing the button 8px
+                            // from the dialog's right edge like the old X.
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .right(px(-8.))
+                                    .flex()
+                                    .items_center()
+                                    .child(
+                                        Button::new("row-details-fullscreen")
+                                            .ghost()
+                                            .with_size(px(24.))
+                                            .p_0()
+                                            .icon(if fullscreen {
+                                                shrink_icon(muted)
+                                            } else {
+                                                enlarge_icon(muted)
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                _ = details_for_fullscreen.update(
+                                                    cx,
+                                                    |details, cx| {
+                                                        details.toggle_fullscreen(cx);
+                                                    },
+                                                );
+                                            }),
+                                    ),
+                            ),
+                    ),
+                )
                 .w(if fullscreen {
                     window.viewport_size().width
                 } else {
@@ -1066,10 +1082,14 @@ impl ResultPanel {
                                                         .text_color(danger),
                                                 )
                                                 .child(
-                                                    div()
+                                                    div().child(
+                                                        selectable_text(
+                                                            "edit-row-failure-label",
+                                                            "保存失败",
+                                                        )
                                                         .text_sm()
-                                                        .text_color(danger)
-                                                        .child("保存失败"),
+                                                        .text_color(danger),
+                                                    ),
                                                 ),
                                         )
                                         .on_click(move |_, _, cx| {
@@ -1718,7 +1738,7 @@ impl ResultPanel {
                             .text_xs()
                             .line_height(relative(1.))
                             .text_color(muted)
-                            .child(type_label),
+                            .child(selectable_text(("column-type-label", ix), &type_label)),
                     )
                     .into_any_element()
             })
@@ -1760,7 +1780,10 @@ impl ResultPanel {
                             .line_height(relative(1.))
                             .font_bold()
                             .text_color(muted)
-                            .child(format!("COLUMNS ({total})")),
+                            .child(selectable_text(
+                                "columns-menu-title",
+                                &format!("COLUMNS ({total})"),
+                            )),
                     )
                     .child(
                         Button::new("columns-search")

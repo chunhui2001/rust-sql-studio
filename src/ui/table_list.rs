@@ -13,8 +13,7 @@ use gpui_kit::*;
 use std::ops::Range;
 
 use crate::models::ConnectionConfig;
-use crate::ui::selectable_text;
-use crate::ui::theme as ui_theme;
+use crate::ui::{selectable_highlighted_text, selectable_text};
 
 const TILE_WIDTH: Pixels = px(200.);
 
@@ -180,12 +179,6 @@ impl Render for TableList {
             theme.radius,
         );
         let mono = theme.mono_font_family.clone();
-        let highlight = HighlightStyle {
-            color: Some(ui_theme::filter_match_text()),
-            background_color: Some(ui_theme::filter_match_background()),
-            font_weight: Some(FontWeight::SEMIBOLD),
-            ..Default::default()
-        };
         let visible = self.visible_tables(cx);
         let count = if visible.len() == self.tables.len() {
             format!("{} · {} 张表", self.source, self.tables.len())
@@ -205,10 +198,9 @@ impl Render for TableList {
             .pb_2()
             .gap_2()
             .child(
-                div()
+                selectable_text("table-list-database", &self.database)
                     .text_base()
-                    .font_semibold()
-                    .child(self.database.clone()),
+                    .font_semibold(),
             )
             .child(
                 div()
@@ -236,61 +228,64 @@ impl Render for TableList {
             None
         };
 
-        let body = if let Some(message) = empty {
-            div()
-                .p_4()
-                .text_sm()
-                .text_color(muted)
-                .child(selectable_text("table-list-message", &message).text_sm())
-                .into_any_element()
-        } else {
-            let view = self.view;
-            let items = visible.into_iter().map(|(ix, ranges)| {
-                let table = &self.tables[ix];
-                let selected = self.selected == Some(ix);
-                let label = StyledText::new(table.clone())
-                    .with_highlights(ranges.into_iter().map(|range| (range, highlight)));
-                h_flex()
-                    .id(ix)
-                    .gap_2()
-                    .px_3()
-                    .rounded(radius)
-                    .map(|this| match view {
-                        TableView::Grid => this
-                            .w(TILE_WIDTH)
-                            .py_2()
-                            .border_1()
-                            .border_color(if selected { primary } else { border }),
-                        TableView::List => this.w_full().py_1(),
-                    })
-                    .when(selected, |this| this.bg(accent))
-                    .hover(|this| this.bg(accent))
-                    .cursor_pointer()
+        let body =
+            if let Some(message) = empty {
+                div()
+                    .p_4()
                     .text_sm()
-                    .font_family(mono.clone())
-                    .tooltip({
-                        let table = table.clone();
-                        move |window, cx| Tooltip::new(table.clone()).build(window, cx)
+                    .text_color(muted)
+                    .child(selectable_text("table-list-message", &message).text_sm())
+                    .into_any_element()
+            } else {
+                let view = self.view;
+                let items =
+                    visible.into_iter().map(|(ix, _ranges)| {
+                        let table = &self.tables[ix];
+                        let selected = self.selected == Some(ix);
+                        let query = self.filter.read(cx).value().trim().to_lowercase();
+                        h_flex()
+                            .id(ix)
+                            .gap_2()
+                            .px_3()
+                            .rounded(radius)
+                            .map(|this| match view {
+                                TableView::Grid => this
+                                    .w(TILE_WIDTH)
+                                    .py_2()
+                                    .border_1()
+                                    .border_color(if selected { primary } else { border }),
+                                TableView::List => this.w_full().py_1(),
+                            })
+                            .when(selected, |this| this.bg(accent))
+                            .hover(|this| this.bg(accent))
+                            .cursor_pointer()
+                            .text_sm()
+                            .font_family(mono.clone())
+                            .tooltip({
+                                let table = table.clone();
+                                move |window, cx| Tooltip::new(table.clone()).build(window, cx)
+                            })
+                            .child(Icon::new(IconName::Table).small().text_color(muted))
+                            .child(div().flex_1().min_w_0().truncate().child(
+                                selectable_highlighted_text(("table-name", ix), table, &query),
+                            ))
+                            .on_click(cx.listener(move |this, event, _, cx| {
+                                this.on_table_click(ix, event, cx)
+                            }))
+                    });
+                div()
+                    .id("table-grid")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_3()
+                    .pb_3()
+                    .child(match view {
+                        TableView::Grid => h_flex().flex_wrap().gap_2().children(items),
+                        TableView::List => v_flex().children(items),
                     })
-                    .child(Icon::new(IconName::Table).small().text_color(muted))
-                    .child(div().flex_1().min_w_0().truncate().child(label))
-                    .on_click(
-                        cx.listener(move |this, event, _, cx| this.on_table_click(ix, event, cx)),
-                    )
-            });
-            div()
-                .id("table-grid")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .px_3()
-                .pb_3()
-                .child(match view {
-                    TableView::Grid => h_flex().flex_wrap().gap_2().children(items),
-                    TableView::List => v_flex().children(items),
-                })
-                .into_any_element()
-        };
+                    .into_any_element()
+            };
 
         // Framed by the workspace's tab card.
         v_flex()

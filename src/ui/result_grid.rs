@@ -1023,7 +1023,13 @@ impl TableDelegate for ResultGrid {
                     }),
                 )
                 .children(selected.then(|| row_select_marker(fg)))
-                .child((row_ix + 1).to_string())
+                .child(
+                    selectable_text(
+                        SharedString::from(format!("row-number-{row_ix}")),
+                        &(row_ix + 1).to_string(),
+                    )
+                    .text_sm(),
+                )
                 .into_any_element();
         };
         if let Some(edit) = self.edit_at(row_ix, col_ix) {

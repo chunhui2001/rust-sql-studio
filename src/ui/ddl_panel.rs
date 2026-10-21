@@ -109,7 +109,11 @@ impl Render for DdlPanel {
             .pb_2()
             .border_b_1()
             .border_color(border)
-            .child(div().text_base().font_semibold().child("DDL"))
+            .child(
+                selectable_text("ddl-heading", "DDL")
+                    .text_base()
+                    .font_semibold(),
+            )
             .child(
                 div()
                     .flex_1()

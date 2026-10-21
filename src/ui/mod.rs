@@ -178,19 +178,19 @@ pub fn card(cx: &App) -> Div {
 }
 
 pub fn card_title(title: impl Into<SharedString>) -> Div {
-    div()
-        .px_3()
-        .pt_3()
-        .pb_2()
-        .text_base()
-        .font_semibold()
-        .child(title.into())
+    let title = title.into();
+    div().px_3().pt_3().pb_2().child(
+        selectable_text("card-title-label", &title)
+            .text_base()
+            .font_semibold(),
+    )
 }
 
 /// Dialog title bar: soft gray bg + bottom border, full-bleed under DialogTitle paddings.
 /// Pair with `.pt_0().overflow_hidden()` on the dialog so the bar meets the top edge.
 pub fn dialog_title(title: impl Into<SharedString>, cx: &App) -> Div {
     let theme = cx.theme();
+    let title = title.into();
     div()
         .ml(-px(16.))
         .mr(-px(16.))
@@ -202,9 +202,11 @@ pub fn dialog_title(title: impl Into<SharedString>, cx: &App) -> Div {
         .border_color(theme.border)
         .rounded_tl(theme.radius_lg)
         .rounded_tr(theme.radius_lg)
-        .text_base()
-        .font_semibold()
-        .child(title.into())
+        .child(
+            selectable_text("dialog-title-label", &title)
+                .text_base()
+                .font_semibold(),
+        )
 }
 
 /// Plain text that can be selected and copied with the mouse.

@@ -21,9 +21,9 @@ use crate::ui::connection_dialog::ConnectionForm;
 use crate::ui::dialog_center::DialogCentering;
 use crate::ui::table_drag::{DraggedColumns, DraggedTable};
 use crate::ui::table_list::match_ranges;
-use crate::ui::theme as ui_theme;
 use crate::ui::{
-    brand, card, card_title, copy_icon, dialog_title, key_icon, selectable_text, unique_icon,
+    brand, card, card_title, copy_icon, dialog_title, key_icon, selectable_highlighted_text,
+    selectable_text, unique_icon,
 };
 
 const CONNECTION_PREFIX: &str = "connection-";
@@ -1992,13 +1992,6 @@ impl Render for ObjectTree {
             .into_iter()
             .map(SharedString::from)
             .collect();
-        let highlight = HighlightStyle {
-            color: Some(ui_theme::filter_match_text()),
-            background_color: Some(ui_theme::filter_match_background()),
-            font_weight: Some(FontWeight::SEMIBOLD),
-            ..Default::default()
-        };
-
         if self.connections.is_empty() {
             return card(cx).child(card_title("数据源")).child(
                 v_flex()
@@ -2235,20 +2228,20 @@ impl Render for ObjectTree {
                                                 .flex_1()
                                                 .min_w_0()
                                                 .truncate()
-                                                .child(
-                                                    StyledText::new(item.label.clone())
-                                                        .with_highlights(
-                                                            match_ranges(&item.label, keyword)
-                                                                .into_iter()
-                                                                .map(|range| (range, highlight)),
-                                                        ),
-                                                )
+                                                .child(selectable_highlighted_text(
+                                                    ("tree-label", ix),
+                                                    &item.label,
+                                                    keyword,
+                                                ))
                                                 .into_any_element(),
                                             None => div()
                                                 .flex_1()
                                                 .min_w_0()
                                                 .truncate()
-                                                .child(item.label.clone())
+                                                .child(selectable_text(
+                                                    ("tree-label", ix),
+                                                    &item.label,
+                                                ))
                                                 .into_any_element(),
                                         };
                                         let col_type = is_column
@@ -2267,7 +2260,10 @@ impl Render for ObjectTree {
                                                     .text_xs()
                                                     .line_height(relative(1.))
                                                     .text_color(muted)
-                                                    .child(ty)
+                                                    .child(selectable_text(
+                                                        ("tree-column-type", ix),
+                                                        &ty,
+                                                    ))
                                             }))
                                     })
                                     .when(is_database || is_table, |this| {

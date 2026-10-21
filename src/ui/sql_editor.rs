@@ -1042,7 +1042,7 @@ impl Render for SqlEditor {
                         .py_2()
                         .border_t_1()
                         .border_color(border)
-                        .children(self.variables.iter().map(|var| {
+                        .children(self.variables.iter().enumerate().map(|(ix, var)| {
                             h_flex()
                                 .items_stretch()
                                 .w(px(VARIABLE_INPUT_WIDTH))
@@ -1059,7 +1059,10 @@ impl Render for SqlEditor {
                                         .border_color(border)
                                         .text_xs()
                                         .text_color(muted)
-                                        .child(var.name.clone()),
+                                        .child(selectable_text(
+                                            ("sql-completion-name", ix),
+                                            &var.name,
+                                        )),
                                 )
                                 .child(
                                     Input::new(&var.input)

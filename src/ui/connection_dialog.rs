@@ -240,7 +240,12 @@ impl ConnectionForm {
                                                         .text_color(color),
                                                 )
                                                 .child(
-                                                    div().text_sm().text_color(color).child(label),
+                                                    selectable_text(
+                                                        "connection-feedback-status",
+                                                        label,
+                                                    )
+                                                    .text_sm()
+                                                    .text_color(color),
                                                 ),
                                         )
                                         .on_click(move |_, _, cx| {

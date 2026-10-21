@@ -11,7 +11,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 
-use crate::ui::{card, maximize_icon, minimize_icon};
+use crate::ui::{card, maximize_icon, minimize_icon, selectable_text};
 
 actions!(terminal_panel, [ToggleTerminalFullscreen]);
 
@@ -227,7 +227,11 @@ impl Render for TerminalPanel {
                             .h(px(10.)),
                     ),
             )
-            .child(div().text_sm().text_color(muted).child("Terminal"))
+            .child(
+                selectable_text("terminal-title", "Terminal")
+                    .text_sm()
+                    .text_color(muted),
+            )
             .child(div().flex_1())
             .child(
                 Button::new("terminal-fullscreen")
@@ -275,7 +279,7 @@ impl Render for TerminalPanel {
                         div()
                             .id(("term-line", i))
                             .whitespace_nowrap()
-                            .child(line.clone())
+                            .child(selectable_text(("terminal-line-text", i), line))
                     })
                     .collect::<Vec<_>>(),
             );
@@ -292,7 +296,7 @@ impl Render for TerminalPanel {
                     .font_family(mono.clone())
                     .text_sm()
                     .text_color(muted)
-                    .child(">"),
+                    .child(selectable_text("terminal-prompt", ">").text_sm()),
             )
             .child(
                 div().flex_1().min_w_0().child(

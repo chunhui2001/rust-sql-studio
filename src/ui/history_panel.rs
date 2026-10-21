@@ -416,23 +416,25 @@ impl Render for HistoryPanel {
                                 .text_sm()
                                 .when_some(entry.remark.clone(), |this, remark| {
                                     this.child(
-                                        div()
-                                            .flex_none()
-                                            .max_w(relative(0.5))
-                                            .truncate()
-                                            .font_semibold()
-                                            .text_color(foreground)
-                                            .child(remark),
+                                        div().flex_none().max_w(relative(0.5)).truncate().child(
+                                            selectable_text(("history-remark", ix), &remark)
+                                                .text_sm()
+                                                .font_semibold()
+                                                .text_color(foreground),
+                                        ),
                                     )
                                 })
                                 .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .font_family(mono.clone())
-                                        .text_color(if has_remark { muted } else { foreground })
-                                        .child(one_line(&entry.sql)),
+                                    div().flex_1().min_w_0().truncate().child(
+                                        selectable_text(("history-sql", ix), &one_line(&entry.sql))
+                                            .text_sm()
+                                            .font_family(mono.clone())
+                                            .text_color(if has_remark {
+                                                muted
+                                            } else {
+                                                foreground
+                                            }),
+                                    ),
                                 ),
                         )
                         .child(
@@ -441,7 +443,11 @@ impl Render for HistoryPanel {
                                 .text_xs()
                                 .text_color(muted)
                                 .child(brand::logo(entry.kind).size(px(12.)))
-                                .child(div().truncate().child(meta)),
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .child(selectable_text(("history-meta", ix), &meta)),
+                                ),
                         ),
                 )
                 .child(

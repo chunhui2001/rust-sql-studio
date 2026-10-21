@@ -1833,7 +1833,10 @@ impl Workspace {
                     .p_2()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child("当前连接暂无可用数据库")
+                    .child(selectable_text(
+                        "workspace-no-available-databases",
+                        "当前连接暂无可用数据库",
+                    ))
             });
 
         let current_database_name = self
@@ -1871,7 +1874,7 @@ impl Workspace {
                     .items_center()
                     .gap_1p5()
                     .child(connection_selector)
-                    .child(div().text_color(muted).child("/"))
+                    .child(selectable_text("workspace-source-separator", "/").text_color(muted))
                     .child(database_selector)
                     .children(copy_database_button),
             )
@@ -1919,11 +1922,10 @@ impl Workspace {
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .child(
-                        div()
-                            .font_family(theme.mono_font_family.clone())
-                            .child(cursor),
+                        selectable_text("workspace-cursor-position", &cursor)
+                            .font_family(theme.mono_font_family.clone()),
                     )
-                    .child(self.dialect.label())
+                    .child(selectable_text("workspace-dialect-label", self.dialect.label()))
                     .child(
                         h_flex()
                             .items_center()

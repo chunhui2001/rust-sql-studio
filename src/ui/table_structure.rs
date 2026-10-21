@@ -1,4 +1,5 @@
 use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, IndexPath, Sizable as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     combobox::{Combobox, ComboboxEvent, ComboboxState},
@@ -8,7 +9,7 @@ use gpui_kit::component::{
     resizable_panel,
     searchable_list::SearchableVec,
     tooltip::Tooltip,
-    v_flex, v_resizable, ActiveTheme as _, Disableable as _, IndexPath, Sizable as _,
+    v_flex, v_resizable,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -20,7 +21,7 @@ use crate::ui::table_drag::DraggedStructureRow;
 use crate::ui::{
     check_icon, close_icon, delete_icon, delete_slash_icon, edit_icon, fk_icon, grip_icon,
     index_icon, key_icon, moved_down_icon, moved_up_icon, new_row_icon, plus_icon, revert_icon,
-    star_icon, unique_icon,
+    selectable_text, star_icon, unique_icon,
 };
 
 /// Header fill: one step darker than the interface's main gray.
@@ -326,8 +327,8 @@ impl TableStructure {
     /// area the other cannot see.
     fn follow_ddl_drag(&mut self, y: f32) {
         if let Some(drag) = self.ddl_drag {
-            self.ddl_height = (drag.start_height + drag.start_y - y)
-                .clamp(DDL_MIN_HEIGHT, DDL_MAX_HEIGHT);
+            self.ddl_height =
+                (drag.start_height + drag.start_y - y).clamp(DDL_MIN_HEIGHT, DDL_MAX_HEIGHT);
         }
     }
 
@@ -555,9 +556,7 @@ impl TableStructure {
             columns.update(cx, |state, cx| {
                 state.set_selected_values(&orig_columns, window, cx)
             });
-            if let Some(Some(editable)) =
-                self.keys.get_mut(ix).map(|key| &mut key.editable)
-            {
+            if let Some(Some(editable)) = self.keys.get_mut(ix).map(|key| &mut key.editable) {
                 editable.kind = orig_kind;
                 editable.algorithm = orig_algorithm;
             }
@@ -585,8 +584,7 @@ impl TableStructure {
     fn generate_ddl_sql(&self, cx: &App) -> String {
         use crate::sql::alter::{ColumnChange, ColumnSpec, KeyChange};
 
-        let column_name =
-            |column: &EditableColumn| column.name.read(cx).value().to_string();
+        let column_name = |column: &EditableColumn| column.name.read(cx).value().to_string();
         let current_spec = |column: &EditableColumn| ColumnSpec {
             name: column_name(column),
             data_type: column.data_type.to_string(),
@@ -1175,7 +1173,7 @@ fn header_cell(
                 .whitespace_nowrap()
                 .overflow_hidden()
                 .text_ellipsis()
-                .child(label),
+                .child(selectable_text(label, label)),
         )
         .child(
             div()
@@ -1468,21 +1466,19 @@ impl Render for TableStructure {
                     h_flex()
                         .items_center()
                         .gap(px(2.))
-                        .child(
-                            div().w(px(24.)).flex_none().when(modified, |this| {
-                                this.child(
-                                    Button::new(("revert-column", ix))
-                                        .ghost()
-                                        .with_size(px(24.))
-                                        .p_0()
-                                        .icon(revert_icon(muted))
-                                        .tooltip("放弃修改")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.revert_column(ix, window, cx);
-                                        })),
-                                )
-                            }),
-                        )
+                        .child(div().w(px(24.)).flex_none().when(modified, |this| {
+                            this.child(
+                                Button::new(("revert-column", ix))
+                                    .ghost()
+                                    .with_size(px(24.))
+                                    .p_0()
+                                    .icon(revert_icon(muted))
+                                    .tooltip("放弃修改")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.revert_column(ix, window, cx);
+                                    })),
+                            )
+                        }))
                         .child(
                             Button::new(("delete-column", ix))
                                 .ghost()
@@ -1691,7 +1687,10 @@ impl Render for TableStructure {
                         .whitespace_nowrap()
                         .overflow_hidden()
                         .text_ellipsis()
-                        .child(key.source.name.clone())
+                        .child(selectable_text(
+                            ("index-name-label", ix),
+                            &key.source.name,
+                        ))
                         .into_any_element()
                 })
                 .child(if let Some(editable) = &key.editable {
@@ -1739,7 +1738,10 @@ impl Render for TableStructure {
                     div()
                         .w(px(key_widths.kind))
                         .flex_none()
-                        .child(key.source.kind.clone())
+                        .child(selectable_text(
+                            ("index-kind-label", ix),
+                            &key.source.kind,
+                        ))
                         .into_any_element()
                 })
                 .child(if let Some(editable) = &key.editable {
@@ -1813,7 +1815,10 @@ impl Render for TableStructure {
                         .whitespace_nowrap()
                         .overflow_hidden()
                         .text_ellipsis()
-                        .child(key.source.columns.clone())
+                        .child(selectable_text(
+                            ("index-columns-label", ix),
+                            &key.source.columns,
+                        ))
                         .into_any_element()
                 })
                 .child(if kind == "主键索引" {
@@ -1838,11 +1843,17 @@ impl Render for TableStructure {
                                     });
                                 }),
                         )
-                        .child(div().text_sm().child(if key.primary_auto_increment {
-                            "主键自增"
-                        } else {
-                            "非自增"
-                        }))
+                        .child(
+                            selectable_text(
+                                ("index-auto-increment-label", ix),
+                                if key.primary_auto_increment {
+                                    "主键自增"
+                                } else {
+                                    "非自增"
+                                },
+                            )
+                            .text_sm(),
+                        )
                         .into_any_element()
                 } else {
                     div()
@@ -1857,21 +1868,19 @@ impl Render for TableStructure {
                     h_flex()
                         .items_center()
                         .gap(px(2.))
-                        .child(
-                            div().w(px(24.)).flex_none().when(modified, |this| {
-                                this.child(
-                                    Button::new(("revert-index", ix))
-                                        .ghost()
-                                        .with_size(px(24.))
-                                        .p_0()
-                                        .icon(revert_icon(muted))
-                                        .tooltip("放弃修改")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.revert_key(ix, window, cx);
-                                        })),
-                                )
-                            }),
-                        )
+                        .child(div().w(px(24.)).flex_none().when(modified, |this| {
+                            this.child(
+                                Button::new(("revert-index", ix))
+                                    .ghost()
+                                    .with_size(px(24.))
+                                    .p_0()
+                                    .icon(revert_icon(muted))
+                                    .tooltip("放弃修改")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.revert_key(ix, window, cx);
+                                    })),
+                            )
+                        }))
                         .child(
                             Button::new(("delete-index", ix))
                                 .ghost()
@@ -1928,8 +1937,7 @@ impl Render for TableStructure {
         let has_changes = self.has_changes(cx);
         // Right edge of the overlay editor's line-number column, measured
         // the same way the editor measures it: 3+ digits of the mono font
-        // after its 6px left padding. The border line sits there; the
-        // editor's own 6px gap separates it from the code.
+        // after its 6px left padding, plus breathing room before the border.
         let ddl_gutter_left = if self.ddl_open {
             let total_lines = self.ddl_editor.read(cx).value().lines().count().max(1);
             let digits = (total_lines.ilog10() as usize + 1).clamp(3, 7);
@@ -1943,9 +1951,14 @@ impl Render for TableStructure {
             };
             let number_width = window
                 .text_system()
-                .shape_line("0".repeat(digits).into(), theme.mono_font_size, &[run], None)
+                .shape_line(
+                    "0".repeat(digits).into(),
+                    theme.mono_font_size,
+                    &[run],
+                    None,
+                )
                 .width;
-            Some(px(6.) + number_width)
+            Some(px(10.) + number_width)
         } else {
             None
         };
@@ -2015,7 +2028,11 @@ impl Render for TableStructure {
                     .border_color(theme.border)
                     .items_center()
                     .child(star_icon().with_size(px(20.)))
-                    .child(div().text_base().child(format!("{} · 表结构", self.table)))
+                    .child(selectable_text(
+                        SharedString::from(format!("table-structure-title-{}", self.table)),
+                        &format!("{} · 表结构", self.table),
+                    )
+                    .text_base())
                     .child(div().flex_1())
                     .child(
                         h_flex().items_center().gap_1().child(
@@ -2104,7 +2121,10 @@ impl Render for TableStructure {
                                                     .whitespace_nowrap()
                                                     .overflow_hidden()
                                                     .text_ellipsis()
-                                                    .child("字段注释说明"),
+                                                    .child(selectable_text(
+                                                        "table-column-description-header",
+                                                        "字段注释说明",
+                                                    )),
                                             )
                                             .child(div().flex_1().min_w_0())
                                             .child(div().w(px(24.)).flex_none()),
@@ -2154,10 +2174,16 @@ impl Render for TableStructure {
                                                         .items_center()
                                                         .gap_2()
                                                         .child(star_icon().with_size(px(20.)))
-                                                        .child(div().text_sm().child(format!(
-                                                            "索引与约束 · {}",
-                                                            self.keys.len()
-                                                        )))
+                                                        .child(
+                                                            selectable_text(
+                                                                "table-keys-title",
+                                                                &format!(
+                                                                    "索引与约束 · {}",
+                                                                    self.keys.len()
+                                                                ),
+                                                            )
+                                                            .text_sm(),
+                                                        )
                                                         .flex_1(),
                                                 )
                                                 .child(
@@ -2277,7 +2303,10 @@ impl Render for TableStructure {
                                                         .py_2()
                                                         .text_sm()
                                                         .text_color(muted)
-                                                        .child("没有索引或约束"),
+                                                        .child(selectable_text(
+                                                            "table-no-keys",
+                                                            "没有索引或约束",
+                                                        )),
                                                 )
                                             },
                                         ),
@@ -2292,7 +2321,7 @@ impl Render for TableStructure {
                         .py_2()
                         .text_sm()
                         .text_color(theme.danger)
-                        .child(error),
+                        .child(selectable_text("table-structure-error", &error)),
                 )
             })
             .when(
@@ -2304,7 +2333,7 @@ impl Render for TableStructure {
                             .py_2()
                             .text_sm()
                             .text_color(muted)
-                            .child("没有字段"),
+                            .child(selectable_text("table-no-columns", "没有字段")),
                     )
                 },
             )
@@ -2407,7 +2436,10 @@ impl Render for TableStructure {
                                     div()
                                         .text_sm()
                                         .text_color(theme.foreground)
-                                        .child("待执行的 SQL"),
+                                        .child(selectable_text(
+                                            "table-pending-sql-heading",
+                                            "待执行的 SQL",
+                                        )),
                                 )
                                 .child(div().flex_1())
                                 .child(
@@ -2465,9 +2497,8 @@ impl Render for TableStructure {
                                         .bordered(false)
                                         .size_full(),
                                 )
-                                // Right border of the line-number column;
-                                // the editor's built-in 6px gap separates
-                                // it from the code.
+                                // Right border of the line-number column,
+                                // with 4px of space after the line numbers.
                                 .when_some(ddl_gutter_left, |this, left| {
                                     this.child(
                                         div()
@@ -2495,7 +2526,11 @@ impl Render for TableStructure {
                     .border_color(theme.border)
                     .bg(theme.background)
                     .when(self.loading, |this| {
-                        this.child(div().text_sm().text_color(muted).child("正在读取字段结构…"))
+                        this.child(
+                            selectable_text("table-loading-columns", "正在读取字段结构…")
+                                .text_sm()
+                                .text_color(muted),
+                        )
                     })
                     .child(div().flex_1())
                     .when(!self.ddl_open, |this| {

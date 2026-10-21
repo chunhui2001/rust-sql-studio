@@ -1,9 +1,9 @@
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{h_flex, ActiveTheme as _, Icon, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex};
 use gpui_kit::*;
 
 use crate::models::ConnectionConfig;
-use crate::ui::grip_icon;
+use crate::ui::{grip_icon, selectable_text};
 
 /// A table being dragged from the data source tree onto the SQL editor.
 #[derive(Clone)]
@@ -67,7 +67,7 @@ impl Render for TableDragPreview {
                     .small()
                     .text_color(theme.muted_foreground),
             )
-            .child(self.table.clone())
+            .child(selectable_text("drag-table-preview-name", &self.table).text_sm())
     }
 }
 
@@ -113,7 +113,7 @@ impl Render for StructureRowDragPreview {
             .text_sm()
             .text_color(theme.popover_foreground)
             .child(grip_icon(theme.muted_foreground).with_size(px(12.)))
-            .child(self.label.clone())
+            .child(selectable_text("drag-structure-preview-label", &self.label).text_sm())
     }
 }
 
