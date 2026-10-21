@@ -23,12 +23,8 @@ use crate::store::{
     EDITOR_SQL_CURSOR_SETTING, EDITOR_SQL_SCROLL_SETTING, EDITOR_SQL_SETTING, Store,
 };
 use crate::ui::selectable_text;
-use crate::ui::statement_gutter::{EDITOR_TEXT_INSET, Gutter, SqlOutline};
+use crate::ui::statement_gutter::{EDITOR_GAP, EDITOR_TEXT_INSET, Gutter, SqlOutline};
 use crate::ui::table_drag::{DraggedColumns, DraggedTable};
-
-/// Space between the line-number gutter and the SQL text, equal to the
-/// editor's top padding.
-const EDITOR_GAP: Pixels = px(8.);
 
 const VARIABLE_INPUT_WIDTH: f32 = 200.;
 

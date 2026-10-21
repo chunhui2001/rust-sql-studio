@@ -17,6 +17,9 @@ use gpui_kit::*;
 use crate::db::{self, TableColumn, TableKeyRow};
 use crate::models::ConnectionConfig;
 use crate::ui::resize_grip;
+use crate::ui::statement_gutter::{
+    CurrentLineHighlight, EDITOR_GAP, EDITOR_TEXT_INSET, LineNumberGutter,
+};
 use crate::ui::table_drag::DraggedStructureRow;
 use crate::ui::{
     check_icon, close_icon, delete_icon, delete_slash_icon, edit_icon, fk_icon, grip_icon,
@@ -238,8 +241,8 @@ impl TableStructure {
         let ddl_editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language("sql")
-                .line_number(true)
-                .soft_wrap(true)
+                .line_number(false)
+                .soft_wrap(false)
                 .folding(false)
         });
         let mut this = Self {
@@ -1687,10 +1690,7 @@ impl Render for TableStructure {
                         .whitespace_nowrap()
                         .overflow_hidden()
                         .text_ellipsis()
-                        .child(selectable_text(
-                            ("index-name-label", ix),
-                            &key.source.name,
-                        ))
+                        .child(selectable_text(("index-name-label", ix), &key.source.name))
                         .into_any_element()
                 })
                 .child(if let Some(editable) = &key.editable {
@@ -1738,10 +1738,7 @@ impl Render for TableStructure {
                     div()
                         .w(px(key_widths.kind))
                         .flex_none()
-                        .child(selectable_text(
-                            ("index-kind-label", ix),
-                            &key.source.kind,
-                        ))
+                        .child(selectable_text(("index-kind-label", ix), &key.source.kind))
                         .into_any_element()
                 })
                 .child(if let Some(editable) = &key.editable {
@@ -1935,30 +1932,9 @@ impl Render for TableStructure {
             key_elements.push(drop_line());
         }
         let has_changes = self.has_changes(cx);
-        // Right edge of the overlay editor's line-number column, measured
-        // the same way the editor measures it: 3+ digits of the mono font
-        // after its 6px left padding, plus breathing room before the border.
-        let ddl_gutter_left = if self.ddl_open {
-            let total_lines = self.ddl_editor.read(cx).value().lines().count().max(1);
-            let digits = (total_lines.ilog10() as usize + 1).clamp(3, 7);
-            let run = TextRun {
-                len: digits,
-                font: font(theme.mono_font_family.clone()),
-                color: black(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let number_width = window
-                .text_system()
-                .shape_line(
-                    "0".repeat(digits).into(),
-                    theme.mono_font_size,
-                    &[run],
-                    None,
-                )
-                .width;
-            Some(px(10.) + number_width)
+        let ddl_gutter = if self.ddl_open {
+            let line_count = self.ddl_editor.read(cx).value().match_indices('\n').count() + 1;
+            Some(LineNumberGutter::measure(line_count, window, cx))
         } else {
             None
         };
@@ -2492,23 +2468,27 @@ impl Render for TableStructure {
                                 .flex_1()
                                 .min_h_0()
                                 .relative()
+                                .when_some(ddl_gutter.as_ref(), |this, gutter| {
+                                    this.pl(gutter.width + EDITOR_GAP - EDITOR_TEXT_INSET)
+                                })
+                                .child(CurrentLineHighlight::render(self.ddl_editor.clone()))
                                 .child(
                                     Editor::new(&self.ddl_editor)
                                         .bordered(false)
                                         .size_full(),
                                 )
-                                // Right border of the line-number column,
-                                // with 4px of space after the line numbers.
-                                .when_some(ddl_gutter_left, |this, left| {
+                                .when_some(ddl_gutter, |this, gutter| {
+                                    let width = gutter.width;
                                     this.child(
                                         div()
                                             .absolute()
                                             .top_0()
                                             .bottom_0()
-                                            .left(left)
+                                            .left(width)
                                             .w(px(1.))
                                             .bg(theme.border),
                                     )
+                                    .child(gutter.render(self.ddl_editor.clone()))
                                 }),
                         ),
                 )

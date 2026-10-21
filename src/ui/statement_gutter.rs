@@ -12,7 +12,7 @@ const MARKER_WIDTH: Pixels = px(2.);
 const RUN_COLUMN_WIDTH: Pixels = px(20.);
 const RUN_ICON_SIZE: Pixels = px(12.);
 /// Space between the run column and the line numbers.
-const NUMBER_PADDING_LEFT: Pixels = px(2.);
+const NUMBER_PADDING_LEFT: Pixels = px(18.);
 /// Space between the line numbers and the gutter's right edge (marker).
 const NUMBER_PADDING_RIGHT: Pixels = px(6.);
 const MIN_DIGITS: usize = 2;
@@ -20,6 +20,8 @@ const MIN_DIGITS: usize = 2;
 /// off: the code-editor left padding plus the reserved gutter margin (both
 /// 6px in gpui-component).
 pub const EDITOR_TEXT_INSET: Pixels = px(12.);
+/// Space between the line-number gutter and the SQL text.
+pub const EDITOR_GAP: Pixels = px(8.);
 
 /// Statement ranges and line starts of the editor text, recomputed on edits.
 #[derive(Default)]
@@ -119,6 +121,140 @@ pub struct Gutter {
     pub width: Pixels,
     font_size: Pixels,
     font: Font,
+}
+
+pub struct LineNumberGutter {
+    pub width: Pixels,
+    line_count: usize,
+    font_size: Pixels,
+    font: Font,
+}
+
+pub struct CurrentLineHighlight;
+
+impl CurrentLineHighlight {
+    pub fn render(editor: Entity<EditorState>) -> impl IntoElement {
+        canvas(
+            move |_, _, cx| {
+                let state = editor.read(cx);
+                let line_height = state.line_height()?;
+                let top = state.input_bounds().origin.y + state.scroll_offset().y;
+                let current_line = state
+                    .value()
+                    .get(..state.cursor())
+                    .unwrap_or_default()
+                    .bytes()
+                    .filter(|byte| *byte == b'\n')
+                    .count();
+                Some((line_height, top + line_height * current_line as f32))
+            },
+            move |bounds, data, window, _| {
+                let Some((line_height, line_top)) = data else {
+                    return;
+                };
+                let row = Bounds::new(
+                    point(bounds.left(), line_top),
+                    size(bounds.size.width, line_height),
+                );
+                if row.intersects(&bounds) {
+                    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                        window.paint_quad(fill(row, theme::active_statement_background()));
+                    });
+                }
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+}
+
+impl LineNumberGutter {
+    pub fn measure(line_count: usize, window: &mut Window, cx: &App) -> Self {
+        let font = font(cx.theme().mono_font_family.clone());
+        let font_size = cx.theme().mono_font_size;
+        let digits = line_count.max(1).to_string().len().max(MIN_DIGITS);
+        let number_width = shape(
+            &"0".repeat(digits),
+            &font,
+            font_size,
+            gpui_kit::black(),
+            window,
+        )
+        .width;
+        Self {
+            width: NUMBER_PADDING_LEFT + number_width + NUMBER_PADDING_RIGHT,
+            line_count,
+            font_size,
+            font,
+        }
+    }
+
+    pub fn render(self, editor: Entity<EditorState>) -> impl IntoElement {
+        canvas(
+            move |_, _, cx| {
+                let state = editor.read(cx);
+                let line_height = state.line_height()?;
+                let top = state.input_bounds().origin.y + state.scroll_offset().y;
+                let current_line = state
+                    .value()
+                    .get(..state.cursor())
+                    .unwrap_or_default()
+                    .bytes()
+                    .filter(|byte| *byte == b'\n')
+                    .count();
+                Some((line_height, top, top + line_height * current_line as f32))
+            },
+            move |bounds, data, window, cx| {
+                let Some((line_height, top, current_line_top)) = data else {
+                    return;
+                };
+                let number_right = bounds.right() - NUMBER_PADDING_RIGHT;
+                let first = (((bounds.top() - top) / line_height).floor().max(0.)) as usize;
+                let last = (((bounds.bottom() - top) / line_height).ceil().max(0.) as usize)
+                    .min(self.line_count.saturating_sub(1));
+                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                    window.paint_quad(fill(bounds, theme::gutter_background()));
+                    let current_row = Bounds::new(
+                        point(bounds.left(), current_line_top),
+                        size(bounds.size.width, line_height),
+                    );
+                    if current_row.intersects(&bounds) {
+                        window.paint_quad(fill(current_row, theme::active_statement_background()));
+                    }
+                    if first > last {
+                        return;
+                    }
+                    for line in first..=last {
+                        let label = (line + 1).to_string();
+                        let shaped = shape(
+                            &label,
+                            &self.font,
+                            self.font_size,
+                            theme::line_number(),
+                            window,
+                        );
+                        shaped
+                            .paint(
+                                point(number_right - shaped.width, top + line_height * line as f32),
+                                line_height,
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            )
+                            .ok();
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .h_full()
+        .w(self.width)
+    }
 }
 
 impl Gutter {
