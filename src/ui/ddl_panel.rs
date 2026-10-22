@@ -152,7 +152,7 @@ impl Render for DdlPanel {
                 .into_any_element()
         };
         let body = match &self.state {
-            DdlState::Empty => message("右键左侧的表，选择「显示表详情」".into()),
+            DdlState::Empty => message("右键左侧的表，选择「表详情」".into()),
             DdlState::Loading => message("正在读取建表语句…".into()),
             DdlState::Failed(error) => message(error.clone()),
             DdlState::Ready => div()

@@ -206,10 +206,23 @@ struct KeyRow {
     primary_auto_increment: bool,
 }
 
+/// Emitted after the pending SQL ran successfully, so the workspace can
+/// refresh the object tree's table lists.
+pub enum TableStructureEvent {
+    Executed {
+        source: SharedString,
+        database: SharedString,
+    },
+}
+
 pub struct TableStructure {
     config: ConnectionConfig,
     database: SharedString,
     table: SharedString,
+    /// New-table mode: the table does not exist yet, `table` stays empty
+    /// until a successful execution turns this into a structure panel.
+    creating: bool,
+    table_name_input: Entity<InputState>,
     columns: Vec<EditableColumn>,
     keys: Vec<KeyRow>,
     active_column_row: Option<usize>,
@@ -227,14 +240,51 @@ pub struct TableStructure {
     keys_scroll: ScrollHandle,
     loading: bool,
     error: Option<SharedString>,
+    /// Whether the pending SQL is currently executing.
+    executing: bool,
+    /// Last execution failure, shown inside the overlay (the panel's own
+    /// error area is dimmed by the scrim while the overlay is open).
+    ddl_error: Option<SharedString>,
     _load_task: Option<Task<()>>,
+    _exec_task: Option<Task<()>>,
 }
+
+impl EventEmitter<TableStructureEvent> for TableStructure {}
 
 impl TableStructure {
     pub fn new(
         config: ConnectionConfig,
         database: SharedString,
         table: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::construct(config, database, table, false, window, cx);
+        this.load(window, cx);
+        this
+    }
+
+    /// A blank new-table panel: no database round-trip, one empty column
+    /// row to start from. A successful execution converts it into the
+    /// structure panel of the created table.
+    pub fn new_table(
+        config: ConnectionConfig,
+        database: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::construct(config, database, SharedString::default(), true, window, cx);
+        this.add_column(window, cx);
+        this.table_name_input
+            .update(cx, |state, cx| state.focus(window, cx));
+        this
+    }
+
+    fn construct(
+        config: ConnectionConfig,
+        database: SharedString,
+        table: SharedString,
+        creating: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -245,10 +295,14 @@ impl TableStructure {
                 .soft_wrap(false)
                 .folding(false)
         });
-        let mut this = Self {
+        let table_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("表名"));
+        Self {
             config,
             database,
             table,
+            creating,
+            table_name_input,
             columns: Vec::new(),
             keys: Vec::new(),
             active_column_row: None,
@@ -264,12 +318,13 @@ impl TableStructure {
             ddl_drag: None,
             columns_scroll: ScrollHandle::new(),
             keys_scroll: ScrollHandle::new(),
-            loading: true,
+            loading: !creating,
             error: None,
+            executing: false,
+            ddl_error: None,
             _load_task: None,
-        };
-        this.load(window, cx);
-        this
+            _exec_task: None,
+        }
     }
 
     pub fn matches(&self, source: &str, database: &str, table: &str) -> bool {
@@ -278,8 +333,14 @@ impl TableStructure {
             && self.table.as_ref() == table
     }
 
-    pub fn table(&self) -> &SharedString {
-        &self.table
+    /// Workspace tab label: structure panels name their table, a
+    /// new-table panel is just 「新建表」 until it is created.
+    pub fn tab_title(&self) -> String {
+        if self.creating {
+            "新建表".to_string()
+        } else {
+            format!("结构 · {}", self.table)
+        }
     }
 
     fn column_width(&self, target: WidthTarget) -> f32 {
@@ -585,6 +646,9 @@ impl TableStructure {
     /// Translates the panel's pending edits into the SQL shown in the
     /// preview editor when 应用 is clicked.
     fn generate_ddl_sql(&self, cx: &App) -> String {
+        if self.creating {
+            return self.generate_create_sql(cx);
+        }
         use crate::sql::alter::{ColumnChange, ColumnSpec, KeyChange};
 
         let column_name = |column: &EditableColumn| column.name.read(cx).value().to_string();
@@ -734,6 +798,187 @@ impl TableStructure {
         )
     }
 
+    /// Assembles the CREATE TABLE preview for a new-table panel: columns
+    /// in panel order (unnamed rows skipped and noted), the primary key
+    /// from the 「主键索引」 rows, indexes from the remaining editable rows.
+    fn generate_create_sql(&self, cx: &App) -> String {
+        use crate::sql::alter::ColumnSpec;
+        use crate::sql::create::{create_table_sql, CreateKey};
+
+        let table = self.table_name_input.read(cx).value().trim().to_string();
+        if table.is_empty() {
+            return "-- 请先填写表名".to_string();
+        }
+        let mut columns: Vec<ColumnSpec> = Vec::new();
+        let mut skipped = 0;
+        for column in &self.columns {
+            let name = column.name.read(cx).value().trim().to_string();
+            if name.is_empty() {
+                skipped += 1;
+                continue;
+            }
+            columns.push(ColumnSpec {
+                name,
+                data_type: column.data_type.to_string(),
+                nullable: column.nullable,
+                default_value: column.default_value.read(cx).value().to_string(),
+                comment: column.comment.read(cx).value().to_string(),
+                auto_increment: false,
+            });
+        }
+        if columns.is_empty() {
+            return "-- 请至少填写一个字段名".to_string();
+        }
+        let mut primary_key: Vec<String> = Vec::new();
+        let mut primary_auto_increment = false;
+        let mut keys: Vec<CreateKey> = Vec::new();
+        for key in &self.keys {
+            if key.pending_delete {
+                continue;
+            }
+            let Some(editable) = &key.editable else {
+                continue;
+            };
+            let selected: Vec<String> = editable
+                .columns
+                .read(cx)
+                .selected_values()
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            match editable.kind.as_ref() {
+                "主键索引" => {
+                    for name in &selected {
+                        if !primary_key.contains(name) {
+                            primary_key.push(name.clone());
+                        }
+                    }
+                    primary_auto_increment |= key.primary_auto_increment;
+                }
+                "唯一索引" | "索引" => {
+                    let name = editable.name.read(cx).value().trim().to_string();
+                    let name = if name.is_empty() {
+                        // Fallback: idx_<table>_<columns>, SQL-identifier safe
+                        // (same rule as the structure panel's index creation).
+                        let mut raw = format!("idx_{table}");
+                        for col in &selected {
+                            raw.push('_');
+                            raw.push_str(col);
+                        }
+                        raw.chars()
+                            .map(|ch| {
+                                if ch.is_alphanumeric() || ch == '_' {
+                                    ch
+                                } else {
+                                    '_'
+                                }
+                            })
+                            .collect()
+                    } else {
+                        name
+                    };
+                    keys.push(CreateKey {
+                        name,
+                        unique: editable.kind.as_ref() == "唯一索引",
+                        algorithm: editable.algorithm.to_string(),
+                        columns: selected,
+                    });
+                }
+                _ => {}
+            }
+        }
+        if primary_auto_increment
+            && let Some(first) = primary_key.first()
+            && let Some(spec) = columns.iter_mut().find(|spec| &spec.name == first)
+        {
+            spec.auto_increment = true;
+        }
+        let mut sql = create_table_sql(
+            self.config.kind,
+            &self.database,
+            &table,
+            &columns,
+            &primary_key,
+            &keys,
+        );
+        if skipped > 0 {
+            sql.push_str(&format!("\n-- 已跳过 {skipped} 个未填写字段名的字段行"));
+        }
+        sql
+    }
+
+    /// Discards everything typed into a new-table panel, back to one
+    /// blank column row (the new-table counterpart of reloading).
+    fn reset_new_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.table_name_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.columns.clear();
+        self.keys.clear();
+        self.active_column_row = None;
+        self.active_key_row = None;
+        self.ddl_open = false;
+        self.ddl_error = None;
+        self.add_column(window, cx);
+        cx.notify();
+    }
+
+    /// Runs the preview editor's SQL against the database. On success the
+    /// overlay closes and the panel reloads (a new-table panel first
+    /// becomes the created table's structure panel); on failure the error
+    /// stays visible inside the overlay for a fix-and-retry.
+    fn execute_ddl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.executing {
+            return;
+        }
+        let sql = self.ddl_editor.read(cx).value().to_string();
+        let statements = crate::sql::statements::executable_statements(&sql);
+        if statements.is_empty() {
+            self.ddl_error = Some("没有可执行的语句".into());
+            cx.notify();
+            return;
+        }
+        self.executing = true;
+        self.ddl_error = None;
+        cx.notify();
+        let run = cx.background_spawn(db::run_statements(
+            self.config.clone(),
+            Some(self.database.to_string()),
+            statements,
+        ));
+        self._exec_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = run.await;
+            _ = this.update_in(cx, |this, window, cx| {
+                this.executing = false;
+                this._exec_task = None;
+                match result {
+                    Ok(_) => {
+                        this.ddl_open = false;
+                        this.ddl_error = None;
+                        if this.creating {
+                            this.table = this
+                                .table_name_input
+                                .read(cx)
+                                .value()
+                                .trim()
+                                .to_string()
+                                .into();
+                            this.creating = false;
+                        }
+                        cx.emit(TableStructureEvent::Executed {
+                            source: this.config.name.clone().into(),
+                            database: this.database.clone(),
+                        });
+                        this.load(window, cx);
+                    }
+                    Err(error) => {
+                        this.ddl_error = Some(format!("执行失败：{error}").into());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
     fn refresh_index_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let names: Vec<SharedString> = self
             .columns
@@ -872,7 +1117,13 @@ impl TableStructure {
     }
 
     pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.load(window, cx);
+        // A new-table panel has nothing to reload yet; refresh just
+        // resets it to blank.
+        if self.creating {
+            self.reset_new_table(window, cx);
+        } else {
+            self.load(window, cx);
+        }
     }
 
     fn editable_column(
@@ -2004,11 +2255,25 @@ impl Render for TableStructure {
                     .border_color(theme.border)
                     .items_center()
                     .child(star_icon().with_size(px(20.)))
-                    .child(selectable_text(
-                        SharedString::from(format!("table-structure-title-{}", self.table)),
-                        &format!("{} · 表结构", self.table),
-                    )
-                    .text_base())
+                    .child(if self.creating {
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().text_base().child("新建表"))
+                            .child(
+                                div().w(px(220.)).child(
+                                    Input::new(&self.table_name_input).small(),
+                                ),
+                            )
+                            .into_any_element()
+                    } else {
+                        selectable_text(
+                            SharedString::from(format!("table-structure-title-{}", self.table)),
+                            &format!("{} · 表结构", self.table),
+                        )
+                        .text_base()
+                        .into_any_element()
+                    })
                     .child(div().flex_1())
                     .child(
                         h_flex().items_center().gap_1().child(
@@ -2490,7 +2755,22 @@ impl Render for TableStructure {
                                     )
                                     .child(gutter.render(self.ddl_editor.clone()))
                                 }),
-                        ),
+                        )
+                        // Execution failures surface inside the overlay:
+                        // the panel's own error area sits under the scrim.
+                        .when_some(self.ddl_error.clone(), |this, error| {
+                            this.child(
+                                div()
+                                    .flex_none()
+                                    .px_3()
+                                    .py_2()
+                                    .border_t_1()
+                                    .border_color(theme.border)
+                                    .text_sm()
+                                    .text_color(theme.danger)
+                                    .child(error),
+                            )
+                        }),
                 )
             })
             // Bottom toolbar: fixed height, always pinned to the panel's
@@ -2525,9 +2805,15 @@ impl Render for TableStructure {
                                     .label("取消")
                                     .disabled(self.loading || !has_changes)
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        // Discard every pending change and reload
-                                        // the structure from the database.
-                                        this.load(window, cx);
+                                        // Discard every pending change: a
+                                        // new-table panel resets to blank,
+                                        // a structure panel reloads from
+                                        // the database.
+                                        if this.creating {
+                                            this.reset_new_table(window, cx);
+                                        } else {
+                                            this.load(window, cx);
+                                        }
                                     })),
                             ),
                         )
@@ -2541,6 +2827,7 @@ impl Render for TableStructure {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         let sql = this.generate_ddl_sql(cx);
                                         this.ddl_open = true;
+                                        this.ddl_error = None;
                                         this.ddl_editor.update(cx, |editor, cx| {
                                             editor.set_value(sql, window, cx);
                                         });
@@ -2554,11 +2841,10 @@ impl Render for TableStructure {
                             Button::new("structure-execute")
                                 .primary()
                                 .small()
-                                .label("执行")
-                                .disabled(self.loading)
-                                .on_click(cx.listener(|_, _, _, _| {
-                                    // Next step: run the editor's SQL via
-                                    // `db::run_statements`, then reload.
+                                .label(if self.executing { "执行中…" } else { "执行" })
+                                .disabled(self.loading || self.executing)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.execute_ddl(window, cx);
                                 })),
                         )
                     }),

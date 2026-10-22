@@ -8,7 +8,19 @@ async-io = "2"
 dirs = "7"
 futures-lite = "2"
 gpui-kit = { version = "0.7", features = ["tree-sitter-sql"] }
+# PNG-encodes the procedurally drawn app icon for the About dialog;
+# already a transitive dependency of GPUI.
+image = { version = "0.25", default-features = false, features = ["png"] }
+lsp-types = { version = "0.97", features = ["proposed"] }
 serde_json = "1"
+tray-icon = "0.26"
 sqlformat = "0.5"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-smol", "tls-rustls", "mysql", "postgres", "sqlite"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
+
+# For hiding the NSWindow via orderOut instead of closing it (closing
+# crashes in GPUI's window teardown on current macOS); both already
+# transitive dependencies of GPUI.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc = "0.2"
+raw-window-handle = "0.6"

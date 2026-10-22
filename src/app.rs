@@ -1,4 +1,4 @@
-use gpui_kit::component::input::{IndentInline, OutdentInline};
+use gpui_kit::component::input::{IndentInline, OutdentInline, ShowCompletions};
 use gpui_kit::component::Theme;
 use gpui_kit::*;
 
@@ -19,13 +19,13 @@ use crate::ui::table_structure::{
 use crate::ui::terminal_panel::{ToggleTerminalFullscreen, KEY_CONTEXT as TERMINAL_CONTEXT};
 use crate::ui::workspace::{
     CancelActiveDrag, ToggleDetailPanel, ToggleMainFullscreen, ToggleSidebar, ToggleTerminal,
-    MAIN_AREA_CONTEXT,
+    Workspace, MAIN_AREA_CONTEXT,
 };
 
 actions!(rust_sql_studio, [About, Quit, ToggleFullScreen, Minimize]);
 
-const APP_NAME: &str = "Rust SQL Studio";
-const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(crate) const APP_NAME: &str = "Rust SQL Studio";
+pub(crate) const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Installs the native menu bar and global shortcuts.
 ///
@@ -65,6 +65,8 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
         KeyBinding::new("cmd-m", Minimize, None),
         KeyBinding::new("secondary-/", ToggleComment, Some(SQL_EDITOR_CONTEXT)),
+        // Manual completion trigger (typing word characters and `.` also opens it).
+        KeyBinding::new("ctrl-space", ShowCompletions, Some(SQL_EDITOR_CONTEXT)),
         KeyBinding::new("secondary-s", SaveSql, Some(SQL_EDITOR_CONTEXT)),
         KeyBinding::new("secondary-i", RunStatement, Some(SQL_EDITOR_CONTEXT)),
         KeyBinding::new(
@@ -115,14 +117,8 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("escape", CloseDdlPanel, None),
     ]);
 
-    cx.on_action(|_: &About, cx| {
-        with_active_window(cx, |window, cx| {
-            let detail = format!(
-                "版本 {APP_VERSION}\n\n纯 Rust 原生桌面数据库客户端\n支持 MySQL、PostgreSQL、SQLite"
-            );
-            let _ = window.prompt(PromptLevel::Info, APP_NAME, Some(&detail), &["好"], cx);
-        });
-    });
+    // About is handled by Workspace (root-level on_action + in-app
+    // dialog); a global handler + native window.prompt never fired.
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &ToggleFullScreen, cx| {
         with_active_window(cx, |window, _| window.toggle_fullscreen());
@@ -145,5 +141,73 @@ pub fn init(cx: &mut App) {
 fn with_active_window(cx: &mut App, f: impl FnOnce(&mut Window, &mut App)) {
     if let Some(handle) = cx.active_window() {
         handle.update(cx, |_, window, cx| f(window, cx)).ok();
+    }
+}
+
+/// Opens the (single) main window with a fresh workspace. Used at
+/// startup and when the tray revives the app after its window was
+/// closed. Returns false when the platform refused the window.
+pub fn open_main_window(cx: &mut App) -> bool {
+    let bounds = Bounds::centered(None, size(px(1200.), px(780.)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions {
+            title: Some(APP_NAME.into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    gpui_kit::open_window(options, cx, |window, cx| {
+        window.on_window_should_close(cx, |window, _| intercept_close(window));
+        cx.new(|cx| Workspace::new(window, cx))
+    })
+    .is_ok()
+}
+
+/// What the close button does on macOS: hide the window and veto the
+/// close. The NSWindow must never be torn down — GPUI 0.3.9's
+/// `MacWindow::drop` (`window.close()` + `autorelease`) aborts on
+/// current macOS with an NSRangeException from
+/// `_NSTouchBarFinderObservation` (removeObserver for "nextResponder").
+/// Hiding is visually identical (window gone, no Dock thumbnail, no
+/// minimize animation); the tray brings it back via
+/// `Window::activate_window` (makeKeyAndOrderFront). Real quits go
+/// through `cx.quit()` (tray menu / Cmd+Q).
+#[cfg(target_os = "macos")]
+fn intercept_close(window: &mut Window) -> bool {
+    hide_window(window);
+    false
+}
+
+/// Elsewhere the close is real: `QuitMode::Explicit` keeps the process
+/// resident in the tray, which reopens a fresh window on demand.
+#[cfg(not(target_os = "macos"))]
+fn intercept_close(_window: &mut Window) -> bool {
+    true
+}
+
+/// Hides the NSWindow (`orderOut:`) without closing it. Any failure
+/// along the way silently leaves the window visible.
+#[cfg(target_os = "macos")]
+#[allow(unexpected_cfgs)] // objc's sel_impl! checks cfg(cargo-clippy) in our crate
+fn hide_window(window: &Window) {
+    use objc::runtime::Object;
+    use objc::{msg_send, sel, sel_impl};
+    use raw_window_handle::RawWindowHandle;
+
+    // Fully qualified: `Window` also has an inherent `window_handle()`
+    // returning GPUI's own handle type, not the raw platform one.
+    let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return;
+    };
+    unsafe {
+        let view = handle.ns_view.as_ptr() as *mut Object;
+        let ns_window: *mut Object = msg_send![view, window];
+        if !ns_window.is_null() {
+            let _: () = msg_send![ns_window, orderOut: std::ptr::null_mut::<Object>()];
+        }
     }
 }

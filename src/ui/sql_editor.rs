@@ -1,7 +1,14 @@
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
+
+use gpui_kit::base::input::{CompletionProvider, Rope};
+use lsp_types::{
+    CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, CompletionTextEdit,
+    Position, Range as LspRange, TextEdit,
+};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::v_flex;
@@ -16,6 +23,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::db;
+use crate::models::ConnectionConfig;
+use crate::sql::completion::{self, CompletionScene};
 use crate::sql::templates::{Template, qualified_table, table_statement};
 use crate::sql::variables::{self, Variable};
 use crate::sql::{Dialect, executable_statements, format_sql, split_statements};
@@ -81,6 +90,154 @@ struct VariableInput {
     _subscription: Subscription,
 }
 
+/// Schema snapshot shared between the editor and its completion
+/// provider: the current connection's tables plus column lists fetched
+/// lazily as statements start referencing them.
+#[derive(Default)]
+struct CompletionSchema {
+    config: Option<ConnectionConfig>,
+    database: String,
+    tables: Vec<String>,
+    /// (name, type) pairs by table name as the database reports it.
+    columns: HashMap<String, Vec<(String, String)>>,
+    /// Tables whose columns are being fetched right now.
+    fetching: HashSet<String>,
+}
+
+impl CompletionSchema {
+    fn columns_of(&self, table: &str) -> Option<&Vec<(String, String)>> {
+        self.columns
+            .get(table)
+            .or_else(|| {
+                self.columns
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(table))
+                    .map(|(_, columns)| columns)
+            })
+    }
+}
+
+/// Turns the shared schema snapshot into editor completion items:
+/// dot-qualified columns, table names after FROM/JOIN, and referenced
+/// columns + tables + keywords everywhere else.
+struct SqlCompletionProvider {
+    schema: Rc<RefCell<CompletionSchema>>,
+}
+
+/// LSP position (UTF-16 character) of a byte offset in `text`.
+fn lsp_position(text: &str, byte_offset: usize) -> Position {
+    let before = &text[..byte_offset.min(text.len())];
+    let line = before.matches('\n').count() as u32;
+    let last_line = before.rsplit('\n').next().unwrap_or("");
+    Position {
+        line,
+        character: last_line.encode_utf16().count() as u32,
+    }
+}
+
+impl SqlCompletionProvider {
+    fn build_items(&self, text: &str, offset: usize) -> Vec<CompletionItem> {
+        let word = completion::current_word(text, offset);
+        let prefix = word.prefix.to_lowercase();
+        let matches = |label: &str| {
+            prefix.is_empty() || label.to_lowercase().starts_with(&prefix)
+        };
+        let range = LspRange {
+            start: lsp_position(text, word.start),
+            end: lsp_position(text, offset),
+        };
+        let make_item = |label: &str, kind: CompletionItemKind, detail: String| CompletionItem {
+            label: label.to_string(),
+            kind: Some(kind),
+            detail: Some(detail),
+            text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+                range,
+                new_text: label.to_string(),
+            })),
+            ..Default::default()
+        };
+        let schema = self.schema.borrow();
+        let mut items = Vec::new();
+        match completion::scene(text, offset) {
+            CompletionScene::Qualified { qualifier } => {
+                let refs = completion::table_refs(text);
+                let table = completion::resolve_table(&refs, &qualifier);
+                if let Some(columns) = schema.columns_of(table) {
+                    for (name, data_type) in columns {
+                        if matches(name) {
+                            items.push(make_item(
+                                name,
+                                CompletionItemKind::FIELD,
+                                data_type.clone(),
+                            ));
+                        }
+                    }
+                }
+            }
+            CompletionScene::Table => {
+                for table in &schema.tables {
+                    if matches(table) {
+                        items.push(make_item(table, CompletionItemKind::CLASS, "表".to_string()));
+                    }
+                }
+            }
+            CompletionScene::General => {
+                let mut seen: HashSet<String> = HashSet::new();
+                for table_ref in completion::table_refs(text) {
+                    let Some(columns) = schema.columns_of(&table_ref.table) else {
+                        continue;
+                    };
+                    for (name, data_type) in columns {
+                        if matches(name) && seen.insert(name.to_lowercase()) {
+                            items.push(make_item(
+                                name,
+                                CompletionItemKind::FIELD,
+                                format!("{} · {}", table_ref.table, data_type),
+                            ));
+                        }
+                    }
+                }
+                for table in &schema.tables {
+                    if matches(table) {
+                        items.push(make_item(table, CompletionItemKind::CLASS, "表".to_string()));
+                    }
+                }
+                for keyword in completion::KEYWORDS {
+                    if matches(keyword) {
+                        items.push(make_item(
+                            keyword,
+                            CompletionItemKind::KEYWORD,
+                            "关键词".to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+        items
+    }
+}
+
+impl CompletionProvider for SqlCompletionProvider {
+    fn is_completion_trigger(&self, _offset: usize, new_text: &str, _cx: &mut App) -> bool {
+        !new_text.is_empty()
+            && new_text
+                .chars()
+                .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '.')
+    }
+
+    fn completions(
+        &self,
+        rope: &Rope,
+        offset: usize,
+        _trigger: CompletionContext,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Task<Result<CompletionResponse>> {
+        let items = self.build_items(&rope.to_string(), offset);
+        Task::ready(Ok(CompletionResponse::Array(items)))
+    }
+}
+
 /// Toolbar (run / format / check) plus the SQL code editor.
 pub struct SqlEditor {
     editor: Entity<EditorState>,
@@ -101,6 +258,10 @@ pub struct SqlEditor {
     scroll_save_task: Option<Task<()>>,
     _load_task: Option<Task<()>>,
     _subscription: Subscription,
+    /// Completion schema shared with the editor's completion provider.
+    completion_schema: Rc<RefCell<CompletionSchema>>,
+    _schema_task: Option<Task<()>>,
+    _prefetch_tasks: Vec<Task<()>>,
     /// Keeps this view notifying when the caret moves, not only when the text changes.
     _cursor: Subscription,
     _quit: Subscription,
@@ -120,12 +281,19 @@ impl SqlEditor {
                 .folding(false)
                 .default_value(DEFAULT_SQL)
         });
+        let completion_schema = Rc::new(RefCell::new(CompletionSchema::default()));
+        editor.update(cx, |state, _| {
+            state.lsp_mut().completion_provider = Some(Rc::new(SqlCompletionProvider {
+                schema: completion_schema.clone(),
+            }));
+        });
         let subscription = cx.subscribe_in(
             &editor,
             window,
             |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.refresh_outline(window, cx);
+                    this.prefetch_completion_columns(window, cx);
                 }
             },
         );
@@ -145,6 +313,9 @@ impl SqlEditor {
             scroll_save_task: None,
             _load_task: None,
             _subscription: subscription,
+            completion_schema,
+            _schema_task: None,
+            _prefetch_tasks: Vec::new(),
             _cursor: cursor,
             _quit: cx.on_app_quit(|this, cx| {
                 let save = this.save_now(cx);
@@ -484,6 +655,87 @@ impl SqlEditor {
     pub fn set_dialect(&mut self, dialect: Dialect, cx: &mut Context<Self>) {
         self.dialect = dialect;
         self.set_status(format!("已切换到 {} 方言", dialect.label()), cx);
+    }
+
+    /// Points completion at a connection + database (or clears it):
+    /// resets the schema snapshot and reloads the table list in the
+    /// background. Columns follow lazily as statements reference tables.
+    pub fn set_completion_context(
+        &mut self,
+        context: Option<(ConnectionConfig, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        {
+            let mut schema = self.completion_schema.borrow_mut();
+            *schema = CompletionSchema::default();
+            if let Some((config, database)) = &context {
+                schema.config = Some(config.clone());
+                schema.database = database.clone();
+            }
+        }
+        self._prefetch_tasks.clear();
+        let Some((config, database)) = context else {
+            return;
+        };
+        let load = cx.background_spawn(db::load_tables(config, database.clone()));
+        self._schema_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let tables = load.await.unwrap_or_default();
+            _ = this.update_in(cx, |this, _, _| {
+                let mut schema = this.completion_schema.borrow_mut();
+                // Ignore a stale load if the context moved on meanwhile.
+                if schema.database == database {
+                    schema.tables = tables;
+                }
+            });
+        }));
+    }
+
+    /// Fetches the columns of every table the current text references
+    /// that completion does not know yet, so dot-completion is ready by
+    /// the time the user asks for it.
+    fn prefetch_completion_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.editor.read(cx).value().to_string();
+        let (config, database, todo) = {
+            let mut schema = self.completion_schema.borrow_mut();
+            let Some(config) = schema.config.clone() else {
+                return;
+            };
+            let mut todo = Vec::new();
+            for table_ref in completion::table_refs(&text) {
+                if schema.columns_of(&table_ref.table).is_none()
+                    && schema.fetching.insert(table_ref.table.clone())
+                {
+                    todo.push(table_ref.table);
+                }
+            }
+            (config, schema.database.clone(), todo)
+        };
+        for table in todo {
+            let load = cx.background_spawn(db::table_columns(
+                config.clone(),
+                database.clone(),
+                table.clone(),
+            ));
+            let schema = self.completion_schema.clone();
+            self._prefetch_tasks
+                .push(cx.spawn_in(window, async move |_, cx| {
+                    let result = load.await;
+                    _ = cx.update(|_, _| {
+                        let mut schema = schema.borrow_mut();
+                        schema.fetching.remove(&table);
+                        let columns = result
+                            .map(|columns| {
+                                columns
+                                    .into_iter()
+                                    .map(|column| (column.name, column.data_type))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        schema.columns.insert(table, columns);
+                    });
+                }));
+        }
     }
 
     /// Formats the selected text, or the whole document when nothing is

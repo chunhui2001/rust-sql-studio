@@ -17,6 +17,7 @@ pub mod table_list;
 pub mod table_structure;
 pub mod terminal_panel;
 pub mod theme;
+pub mod tray;
 pub mod workspace;
 
 use gpui_kit::component::{

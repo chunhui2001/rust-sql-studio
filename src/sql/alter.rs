@@ -64,13 +64,13 @@ pub enum KeyChange {
     Manual { description: String },
 }
 
-fn escape_literal(text: &str) -> String {
+pub(crate) fn escape_literal(text: &str) -> String {
     text.replace('\'', "''")
 }
 
 /// Full MySQL column definition. MODIFY/CHANGE redefine the whole column,
 /// so every attribute must be present or it would be silently dropped.
-fn mysql_column_def(kind: Dialect, spec: &ColumnSpec) -> String {
+pub(crate) fn mysql_column_def(kind: Dialect, spec: &ColumnSpec) -> String {
     let mut def = quote_ident(kind, &spec.name);
     if !spec.data_type.trim().is_empty() {
         def.push(' ');
@@ -181,7 +181,7 @@ fn drop_index_sql(kind: Dialect, table: &str, table_sql: &str, name: &str) -> St
     }
 }
 
-fn index_using(algorithm: &str) -> String {
+pub(crate) fn index_using(algorithm: &str) -> String {
     let algo = algorithm.trim();
     if algo.is_empty() || algo.eq_ignore_ascii_case("BTREE") {
         String::new()
@@ -190,7 +190,7 @@ fn index_using(algorithm: &str) -> String {
     }
 }
 
-fn quoted_columns(kind: Dialect, columns: &[String]) -> String {
+pub(crate) fn quoted_columns(kind: Dialect, columns: &[String]) -> String {
     columns
         .iter()
         .map(|c| quote_ident(kind, c))

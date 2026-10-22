@@ -69,7 +69,7 @@ pub enum ObjectTreeEvent {
         database: SharedString,
         table: SharedString,
     },
-    /// 「显示表详情」 was chosen on a table.
+    /// 「表详情」 was chosen on a table.
     ShowTableDetail {
         config: ConnectionConfig,
         database: SharedString,
@@ -77,6 +77,18 @@ pub enum ObjectTreeEvent {
     },
     ShowTableStructure {
         config: ConnectionConfig,
+        database: SharedString,
+        table: SharedString,
+    },
+    /// 「新建表」 was chosen on a database.
+    CreateTable {
+        config: ConnectionConfig,
+        database: SharedString,
+    },
+    /// A table was dropped from the tree; the workspace closes any panel
+    /// showing it.
+    TableDropped {
+        source: SharedString,
         database: SharedString,
         table: SharedString,
     },
@@ -1208,6 +1220,112 @@ impl ObjectTree {
         }
     }
 
+    fn create_table(&self, item: &TreeItem, cx: &mut Context<Self>) {
+        if let Some(config) = self.config_of(&item.id) {
+            cx.emit(ObjectTreeEvent::CreateTable {
+                config,
+                database: item.label.clone(),
+            });
+        }
+    }
+
+    /// Asks for confirmation before dropping a table (same dialog shape
+    /// as 删除连接）.
+    fn confirm_drop_table(&self, item: &TreeItem, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((config, database, table)) = self.table_of(item) else {
+            return;
+        };
+        let Some(conn_id) = item.id.split('/').next().and_then(root_connection_id) else {
+            return;
+        };
+        let message = format!(
+            "确定删除表「{database}.{table}」吗？表中的全部数据将一并删除，此操作不可撤销。"
+        );
+        let this = cx.entity().downgrade();
+        let centering = DialogCentering::default();
+        window.open_dialog(cx, move |dialog, window, cx| {
+            let this = this.clone();
+            let (config, database, table) = (config.clone(), database.clone(), table.clone());
+            dialog
+                .pt_0()
+                .overflow_hidden()
+                .title(centering.title(dialog_title("删除表", cx)))
+                .w(px(420.))
+                .margin_top(centering.margin_top(window))
+                .opacity(centering.reveal_opacity())
+                .child(selectable_text("drop-table-message", &message).text_sm())
+                .footer(
+                    h_flex()
+                        .relative()
+                        .w_full()
+                        .justify_end()
+                        .gap_2()
+                        .child(centering.footer_probe())
+                        .child(
+                            Button::new("cancel")
+                                .outline()
+                                .label("取消")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(Button::new("delete").danger().label("删除").on_click(
+                            move |_, window, cx| {
+                                window.close_dialog(cx);
+                                _ = this.update(cx, |this, cx| {
+                                    this.drop_table(
+                                        conn_id,
+                                        config.clone(),
+                                        database.clone(),
+                                        table.clone(),
+                                        cx,
+                                    )
+                                });
+                            },
+                        )),
+                )
+        });
+    }
+
+    /// Drops the table and refreshes its database's table list; failures
+    /// are reported on the status bar and leave the tree untouched.
+    fn drop_table(
+        &self,
+        conn_id: u64,
+        config: ConnectionConfig,
+        database: SharedString,
+        table: SharedString,
+        cx: &mut Context<Self>,
+    ) {
+        let drop_sql = format!(
+            "DROP TABLE {}",
+            crate::sql::templates::qualified_table(config.kind, &database, &table)
+        );
+        let source: SharedString = config.name.clone().into();
+        let run = cx.background_spawn(db::run_statements(
+            config.clone(),
+            Some(database.to_string()),
+            vec![drop_sql],
+        ));
+        cx.spawn(async move |this, cx| {
+            let result = run.await;
+            _ = this.update(cx, |this, cx| match result {
+                Ok(_) => {
+                    cx.emit(ObjectTreeEvent::TableDropped {
+                        source: source.clone(),
+                        database: database.clone(),
+                        table: table.clone(),
+                    });
+                    this.refresh_tables_inner(conn_id, config.clone(), database, cx);
+                }
+                Err(error) => {
+                    cx.emit(ObjectTreeEvent::Status(
+                        format!("删除表「{table}」失败：{error}").into(),
+                    ));
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Adds the connection, saves it and immediately connects to it.
     pub fn add_connection(&mut self, config: ConnectionConfig, cx: &mut Context<Self>) {
         self.next_id += 1;
@@ -1409,7 +1527,31 @@ impl ObjectTree {
         ) else {
             return;
         };
-        let database = item.label.clone();
+        self.refresh_tables_inner(conn_id, config, item.label.clone(), cx);
+    }
+
+    /// Reloads the table list of `database` on the connection named
+    /// `source` (used after a panel executed DDL that may have created
+    /// or altered tables).
+    pub fn refresh_tables(&mut self, source: &str, database: &str, cx: &mut Context<Self>) {
+        let Some((conn_id, config)) = self
+            .connections
+            .iter()
+            .find(|conn| conn.config.name == source)
+            .map(|conn| (conn.id, conn.config.clone()))
+        else {
+            return;
+        };
+        self.refresh_tables_inner(conn_id, config, database.into(), cx);
+    }
+
+    fn refresh_tables_inner(
+        &self,
+        conn_id: u64,
+        config: ConnectionConfig,
+        database: SharedString,
+        cx: &mut Context<Self>,
+    ) {
         cx.emit(ObjectTreeEvent::Status(
             format!("正在刷新 {database} 的表…").into(),
         ));
@@ -1652,7 +1794,8 @@ impl ObjectTree {
         cx: &App,
     ) -> PopupMenu {
         if entry.depth() == 2 {
-            let (open, detail, structure, item) = (
+            let (open, detail, structure, drop, item) = (
+                this.clone(),
                 this.clone(),
                 this.clone(),
                 this.clone(),
@@ -1660,6 +1803,7 @@ impl ObjectTree {
             );
             let open_item = item.clone();
             let structure_item = item.clone();
+            let drop_item = item.clone();
             return menu
                 .item(PopupMenuItem::new("打开表").icon(IconName::Table).on_click(
                     move |_, _, cx| {
@@ -1667,7 +1811,7 @@ impl ObjectTree {
                     },
                 ))
                 .item(
-                    PopupMenuItem::new("显示表详情")
+                    PopupMenuItem::new("表详情")
                         .icon(IconName::Info)
                         .on_click(move |_, _, cx| {
                             _ = detail.update(cx, |tree, cx| tree.show_table_detail(&item, cx));
@@ -1679,17 +1823,40 @@ impl ObjectTree {
                             tree.show_table_structure(&structure_item, cx)
                         });
                     },
-                ));
+                ))
+                .separator()
+                .item(
+                    PopupMenuItem::new("删除表")
+                        .icon(IconName::Trash)
+                        .on_click(move |_, window, cx| {
+                            _ = drop.update(cx, |tree, cx| {
+                                tree.confirm_drop_table(&drop_item, window, cx)
+                            });
+                        }),
+                );
         }
         if entry.depth() == 1 {
-            let (open, refresh, item) = (this.clone(), this.clone(), entry.item().clone());
+            let (open, create, refresh, item) = (
+                this.clone(),
+                this.clone(),
+                this.clone(),
+                entry.item().clone(),
+            );
             let open_item = item.clone();
+            let create_item = item.clone();
             return menu
                 .item(
                     PopupMenuItem::new("显示所有表")
                         .icon(IconName::Table)
                         .on_click(move |_, _, cx| {
                             _ = open.update(cx, |tree, cx| tree.open_database(&open_item, cx));
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("新建表")
+                        .icon(IconName::Plus)
+                        .on_click(move |_, _, cx| {
+                            _ = create.update(cx, |tree, cx| tree.create_table(&create_item, cx));
                         }),
                 )
                 .item(

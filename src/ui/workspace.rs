@@ -13,6 +13,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::app::{About, APP_VERSION};
 use crate::db;
 use crate::models::{CellValue, ConnectionConfig, QueryResult};
 use crate::sql::row_update::{delete_row_sql, insert_row_sql, update_row_sql};
@@ -33,7 +34,7 @@ use crate::ui::row_editor::{edited_cell, original_text};
 use crate::ui::saved_sql_panel::{SavedSqlEvent, SavedSqlPanel};
 use crate::ui::sql_editor::{RunScope, SqlEditor, SqlEditorEvent};
 use crate::ui::table_list::{TableList, TableListEvent};
-use crate::ui::table_structure::TableStructure;
+use crate::ui::table_structure::{TableStructure, TableStructureEvent};
 use crate::ui::terminal_panel::{TerminalPanel, TerminalPanelEvent};
 use crate::ui::{
     card, copy_icon, dialog_title, maximize_icon, minimize_icon, resize_grip, selectable_text,
@@ -108,7 +109,7 @@ pub struct Workspace {
     main_fullscreen: bool,
     /// Table lists opened beside the SQL editor, one tab per database.
     table_lists: Vec<(Entity<TableList>, Subscription)>,
-    table_structures: Vec<Entity<TableStructure>>,
+    table_structures: Vec<(Entity<TableStructure>, Subscription)>,
     /// Which tab fills the main area.
     main_tab: MainTab,
     active_connection: Option<String>,
@@ -127,6 +128,9 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // Let the tray pump deliver connection picks to this window.
+        let workspace = cx.entity().downgrade();
+        crate::ui::tray::register_workspace(cx, workspace);
         let dialect = Dialect::default();
         let object_tree = cx.new(|cx| ObjectTree::new(cx));
         let history = cx.new(HistoryPanel::new);
@@ -343,6 +347,23 @@ impl Workspace {
                         window,
                         cx,
                     ),
+                    ObjectTreeEvent::CreateTable { config, database } => {
+                        this.open_create_table(config.clone(), database.clone(), window, cx)
+                    }
+                    ObjectTreeEvent::TableDropped {
+                        source,
+                        database,
+                        table,
+                    } => {
+                        // Close the dropped table's structure panel if open.
+                        if let Some(ix) = this
+                            .table_structures
+                            .iter()
+                            .position(|(panel, _)| panel.read(cx).matches(source, database, table))
+                        {
+                            this.close_table_structure(ix, cx);
+                        }
+                    }
                     ObjectTreeEvent::TablesRefreshed {
                         source,
                         database,
@@ -381,6 +402,17 @@ impl Workspace {
                     }
                     ObjectTreeEvent::ConnectionsChanged(names) => {
                         this.update_connection_picker(names.clone(), window, cx);
+                        // Keep the tray menu's connection section in
+                        // sync, and consume a tray pick made before
+                        // this workspace had loaded its connections.
+                        crate::ui::tray::set_connections(cx, names.clone());
+                        crate::ui::tray::set_active(cx, this.active_connection.clone());
+                        if let Some(pending) =
+                            crate::ui::tray::take_pending_activation(cx)
+                            && names.iter().any(|name| name == &pending)
+                        {
+                            this.activate_connection(pending, window, cx);
+                        }
                     }
                     ObjectTreeEvent::ConnectionDatabasesChanged { name, databases } => {
                         if this.active_connection.as_deref() == Some(name.as_ref()) {
@@ -533,8 +565,17 @@ impl Workspace {
         }
         if let Some(selected) = &selected {
             self.active_connection = Some(selected.config.name.clone());
+            crate::ui::tray::set_active(cx, self.active_connection.clone());
         }
         self.selected_database = selected;
+        // Keep editor completion pointed at the same connection + database.
+        let completion_context = self
+            .selected_database
+            .as_ref()
+            .map(|selected| (selected.config.clone(), selected.database.to_string()));
+        self.editor.update(cx, |editor, cx| {
+            editor.set_completion_context(completion_context, window, cx)
+        });
         if let Some(connection) = self.active_connection.clone() {
             let connection_value: SharedString = connection.clone().into();
             self.connection_picker.update(cx, |picker, cx| {
@@ -553,7 +594,12 @@ impl Workspace {
         cx.notify();
     }
 
-    fn activate_connection(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn activate_connection(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let switching = self.active_connection.as_deref() != Some(name.as_str());
         if !switching
             && self
@@ -564,6 +610,7 @@ impl Workspace {
             return;
         }
         self.active_connection = Some(name.clone());
+        crate::ui::tray::set_active(cx, Some(name.clone()));
         if switching {
             self.selected_database = None;
         }
@@ -610,6 +657,7 @@ impl Workspace {
             .unwrap_or_default();
         if self.active_connection.is_some() && selected.is_empty() {
             self.active_connection = None;
+            crate::ui::tray::set_active(cx, None);
             self.selected_database = None;
             self.update_database_picker(Vec::new(), None, window, cx);
         }
@@ -745,6 +793,60 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Menu 关于: in-app about dialog. (The former global handler +
+    /// native `window.prompt` never fired, so About lives here with
+    /// the other root-level action handlers.)
+    fn show_about(&mut self, _: &About, window: &mut Window, cx: &mut Context<Self>) {
+        let version = format!("版本 {APP_VERSION}");
+        // Enlarged tray glyph, inked in the theme foreground so it
+        // reads on both light and dark dialogs (like the menu bar's
+        // template tinting).
+        let fg = Rgba::from(cx.theme().foreground);
+        let icon = crate::ui::tray::icon_image(
+            176,
+            (
+                (fg.r * 255.) as u8,
+                (fg.g * 255.) as u8,
+                (fg.b * 255.) as u8,
+            ),
+        );
+        let centering = DialogCentering::default();
+        window.open_dialog(cx, move |dialog, window, cx| {
+            let icon = icon.clone();
+            dialog
+                .pt_0()
+                .overflow_hidden()
+                .title(centering.title(dialog_title("关于 Rust SQL Studio", cx)))
+                .w(px(420.))
+                .margin_top(centering.margin_top(window))
+                .opacity(centering.reveal_opacity())
+                .child(
+                    v_flex()
+                        .items_center()
+                        .gap_3()
+                        .when_some(icon, |this, icon| this.child(img(icon).size(px(72.))))
+                        .child(selectable_text("about-version", &version))
+                        .child(selectable_text(
+                            "about-desc",
+                            "纯 Rust 原生桌面数据库客户端，支持 MySQL、PostgreSQL、SQLite。",
+                        )),
+                )
+                .footer(
+                    h_flex()
+                        .relative()
+                        .w_full()
+                        .justify_end()
+                        .gap_2()
+                        .child(centering.footer_probe())
+                        .child(
+                            Button::new("about-ok")
+                                .label("好")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        ),
+                )
+        });
+    }
+
     /// Hides the detail panel, or shows it again with what it last showed.
     /// Table fullscreen keeps its state and resizes to the remaining center area.
     fn toggle_detail_panel(
@@ -814,10 +916,9 @@ impl Workspace {
                 ),
             );
         }
-        for (ix, structure) in self.table_structures.iter().enumerate() {
-            let table = structure.read(cx).table().clone();
+        for (ix, (structure, _)) in self.table_structures.iter().enumerate() {
             tabs.push(
-                Tab::new().label(format!("结构 · {table}")).suffix(
+                Tab::new().label(structure.read(cx).tab_title()).suffix(
                     Button::new(("close-table-structure", ix))
                         .ghost()
                         .xsmall()
@@ -835,12 +936,14 @@ impl Workspace {
             }
             MainTab::Structure(ix) if ix < self.table_structures.len() => (
                 self.table_lists.len() + ix + 1,
-                self.table_structures[ix].clone().into_any_element(),
+                self.table_structures[ix].0.clone().into_any_element(),
             ),
             _ => (0, self.editor.clone().into_any_element()),
         };
         let selected_structure = match self.main_tab {
-            MainTab::Structure(ix) => self.table_structures.get(ix).cloned(),
+            MainTab::Structure(ix) => {
+                self.table_structures.get(ix).map(|(panel, _)| panel.clone())
+            }
             _ => None,
         };
         let muted = cx.theme().muted_foreground;
@@ -937,13 +1040,46 @@ impl Workspace {
         if let Some(ix) = self
             .table_structures
             .iter()
-            .position(|panel| panel.read(cx).matches(&config.name, &database, &table))
+            .position(|(panel, _)| panel.read(cx).matches(&config.name, &database, &table))
         {
             self.set_main_tab(MainTab::Structure(ix), cx);
             return;
         }
         let panel = cx.new(|cx| TableStructure::new(config, database, table, window, cx));
-        self.table_structures.push(panel);
+        self.push_structure_panel(panel, window, cx);
+    }
+
+    /// Opens a blank new-table panel for `database` (several may coexist).
+    fn open_create_table(
+        &mut self,
+        config: ConnectionConfig,
+        database: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let panel = cx.new(|cx| TableStructure::new_table(config, database, window, cx));
+        self.push_structure_panel(panel, window, cx);
+    }
+
+    /// Registers a structure panel and switches to its tab. The panel's
+    /// execution event refreshes the object tree's table lists.
+    fn push_structure_panel(
+        &mut self,
+        panel: Entity<TableStructure>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let subscription = cx.subscribe_in(
+            &panel,
+            window,
+            |this, _, event: &TableStructureEvent, _, cx| {
+                let TableStructureEvent::Executed { source, database } = event;
+                this.object_tree.update(cx, |tree, cx| {
+                    tree.refresh_tables(source, database, cx)
+                });
+            },
+        );
+        self.table_structures.push((panel, subscription));
         self.set_main_tab(MainTab::Structure(self.table_structures.len() - 1), cx);
     }
 
@@ -1986,6 +2122,7 @@ impl Render for Workspace {
         v_flex()
             .size_full()
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::show_about))
             .on_action(cx.listener(Self::toggle_detail_panel))
             .on_action(cx.listener(Self::on_toggle_main_fullscreen))
             .on_action(cx.listener(Self::toggle_sidebar))
