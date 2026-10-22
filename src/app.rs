@@ -158,36 +158,47 @@ pub fn open_main_window(cx: &mut App) -> bool {
         ..Default::default()
     };
     gpui_kit::open_window(options, cx, |window, cx| {
-        window.on_window_should_close(cx, |window, _| intercept_close(window));
+        window.on_window_should_close(cx, intercept_close);
         cx.new(|cx| Workspace::new(window, cx))
     })
     .is_ok()
 }
 
-/// What the close button does on macOS: hide the window and veto the
-/// close. The NSWindow must never be torn down — GPUI 0.3.9's
-/// `MacWindow::drop` (`window.close()` + `autorelease`) aborts on
-/// current macOS with an NSRangeException from
-/// `_NSTouchBarFinderObservation` (removeObserver for "nextResponder").
-/// Hiding is visually identical (window gone, no Dock thumbnail, no
-/// minimize animation); the tray brings it back via
-/// `Window::activate_window` (makeKeyAndOrderFront). Real quits go
-/// through `cx.quit()` (tray menu / Cmd+Q).
+/// On macOS, hide the window and veto its close. GPUI 0.3.9's window
+/// teardown can abort in AppKit, so keep the native window alive for
+/// restoration from the tray. Leave a fullscreen Space before hiding it.
 #[cfg(target_os = "macos")]
-fn intercept_close(window: &mut Window) -> bool {
-    hide_window(window);
+fn intercept_close(window: &mut Window, _: &mut App) -> bool {
+    if window.is_fullscreen() {
+        window.toggle_fullscreen();
+        wait_for_fullscreen_exit(window, std::time::Instant::now());
+    } else {
+        hide_window(window);
+    }
     false
+}
+
+#[cfg(target_os = "macos")]
+fn wait_for_fullscreen_exit(window: &mut Window, started: std::time::Instant) {
+    const EXIT_TRANSITION_GRACE: std::time::Duration = std::time::Duration::from_millis(750);
+
+    window.on_next_frame(move |window, _| {
+        if window.is_fullscreen() || started.elapsed() < EXIT_TRANSITION_GRACE {
+            wait_for_fullscreen_exit(window, started);
+        } else {
+            hide_window(window);
+        }
+    });
 }
 
 /// Elsewhere the close is real: `QuitMode::Explicit` keeps the process
 /// resident in the tray, which reopens a fresh window on demand.
 #[cfg(not(target_os = "macos"))]
-fn intercept_close(_window: &mut Window) -> bool {
+fn intercept_close(_window: &mut Window, _cx: &mut App) -> bool {
     true
 }
 
-/// Hides the NSWindow (`orderOut:`) without closing it. Any failure
-/// along the way silently leaves the window visible.
+/// Hides the NSWindow (`orderOut:`) without closing it.
 #[cfg(target_os = "macos")]
 #[allow(unexpected_cfgs)] // objc's sel_impl! checks cfg(cargo-clippy) in our crate
 fn hide_window(window: &Window) {
@@ -195,8 +206,6 @@ fn hide_window(window: &Window) {
     use objc::{msg_send, sel, sel_impl};
     use raw_window_handle::RawWindowHandle;
 
-    // Fully qualified: `Window` also has an inherent `window_handle()`
-    // returning GPUI's own handle type, not the raw platform one.
     let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window) else {
         return;
     };
