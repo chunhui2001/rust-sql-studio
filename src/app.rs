@@ -32,6 +32,11 @@ pub(crate) const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// On macOS the title bar (and its traffic-light buttons) is only revealed in
 /// fullscreen together with the menu bar, so the app must provide a main menu.
 pub fn init(cx: &mut App) {
+    // Fullscreen close destroys the NSWindow. Install the Touch Bar guard
+    // before any window exists, so that teardown cannot abort the process.
+    #[cfg(target_os = "macos")]
+    touch_bar_guard::install();
+
     // Dialogs and dropdowns appear at once. Dropdown motion has no per-component
     // switch, so this also stills other non-essential animations such as spinners.
     cx.set_reduce_motion(true);
@@ -147,6 +152,9 @@ fn with_active_window(cx: &mut App, f: impl FnOnce(&mut Window, &mut App)) {
 /// Opens the (single) main window with a fresh workspace. Used at
 /// startup and when the tray revives the app after its window was
 /// closed. Returns false when the platform refused the window.
+///
+/// A window opened this way is always windowed, including after a
+/// fullscreen red-close destroyed the previous one.
 pub fn open_main_window(cx: &mut App) -> bool {
     let bounds = Bounds::centered(None, size(px(1200.), px(780.)), cx);
     let options = WindowOptions {
@@ -157,38 +165,37 @@ pub fn open_main_window(cx: &mut App) -> bool {
         }),
         ..Default::default()
     };
-    gpui_kit::open_window(options, cx, |window, cx| {
+    let opened = gpui_kit::open_window(options, cx, |window, cx| {
         window.on_window_should_close(cx, intercept_close);
         cx.new(|cx| Workspace::new(window, cx))
     })
-    .is_ok()
+    .is_ok();
+    // The Touch Bar finder class is sometimes registered only once a
+    // window exists. Retry before the next display cycle.
+    #[cfg(target_os = "macos")]
+    touch_bar_guard::install();
+    opened
 }
 
-/// On macOS, hide the window and veto its close. GPUI 0.3.9's window
-/// teardown can abort in AppKit, so keep the native window alive for
-/// restoration from the tray. Leave a fullscreen Space before hiding it.
+/// On macOS the red button does not quit (`QuitMode::Explicit`).
+///
+/// A windowed window is hidden with `orderOut:` and kept alive, so
+/// the tray can show the same workspace again. A native-fullscreen
+/// window is closed for real: AppKit tears the fullscreen Space down
+/// with the window (Docker Desktop). Hiding it in place leaves a
+/// black Space; exiting fullscreen first shows the window shrink
+/// back to the desktop and only then disappear. The tray's replacement
+/// window opens windowed.
 #[cfg(target_os = "macos")]
-fn intercept_close(window: &mut Window, _: &mut App) -> bool {
+fn intercept_close(window: &mut Window, _cx: &mut App) -> bool {
     if window.is_fullscreen() {
-        window.toggle_fullscreen();
-        wait_for_fullscreen_exit(window, std::time::Instant::now());
+        // The private class may not have been registered at startup.
+        touch_bar_guard::install();
+        true
     } else {
-        hide_window(window);
+        let _ = hide_window(window);
+        false
     }
-    false
-}
-
-#[cfg(target_os = "macos")]
-fn wait_for_fullscreen_exit(window: &mut Window, started: std::time::Instant) {
-    const EXIT_TRANSITION_GRACE: std::time::Duration = std::time::Duration::from_millis(750);
-
-    window.on_next_frame(move |window, _| {
-        if window.is_fullscreen() || started.elapsed() < EXIT_TRANSITION_GRACE {
-            wait_for_fullscreen_exit(window, started);
-        } else {
-            hide_window(window);
-        }
-    });
 }
 
 /// Elsewhere the close is real: `QuitMode::Explicit` keeps the process
@@ -198,25 +205,147 @@ fn intercept_close(_window: &mut Window, _cx: &mut App) -> bool {
     true
 }
 
-/// Hides the NSWindow (`orderOut:`) without closing it.
+/// Hides the NSWindow (`orderOut:`) without closing it. Returns
+/// whether the native call was reached successfully.
 #[cfg(target_os = "macos")]
 #[allow(unexpected_cfgs)] // objc's sel_impl! checks cfg(cargo-clippy) in our crate
-fn hide_window(window: &Window) {
+fn hide_window(window: &Window) -> bool {
     use objc::runtime::Object;
     use objc::{msg_send, sel, sel_impl};
     use raw_window_handle::RawWindowHandle;
 
     let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window) else {
-        return;
+        eprintln!("[window] hide: no raw window handle");
+        return false;
     };
     let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-        return;
+        eprintln!("[window] hide: not an AppKit window");
+        return false;
     };
     unsafe {
         let view = handle.ns_view.as_ptr() as *mut Object;
         let ns_window: *mut Object = msg_send![view, window];
-        if !ns_window.is_null() {
-            let _: () = msg_send![ns_window, orderOut: std::ptr::null_mut::<Object>()];
+        if ns_window.is_null() {
+            eprintln!("[window] hide: NSView has no NSWindow");
+            return false;
         }
+        let _: () = msg_send![ns_window, orderOut: std::ptr::null_mut::<Object>()];
+        true
+    }
+}
+
+/// Catches the AppKit exception that aborts the process when a window
+/// is destroyed on a Mac with a Touch Bar (or TouchBarServer) running.
+///
+/// GPUI drops AccessKit's `SubclassingAdapter` in `MacWindow::drop`,
+/// which swaps the content view's class back to `NSView` and clears
+/// the KVO registration. On the next display cycle
+/// `-[_NSTouchBarFinderObservation invalidate]` calls `removeObserver:`
+/// for `nextResponder` anyway, and AppKit throws `NSRangeException`.
+/// Nothing in the app is on that stack, and the exception crosses
+/// QuartzCore's C++ frames, so it terminates the process.
+///
+/// The real `invalidate` still runs. Only the throw is swallowed, which
+/// is the case where the observer is already gone.
+#[cfg(target_os = "macos")]
+mod touch_bar_guard {
+    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+
+    use objc2::runtime::{AnyClass, AnyObject, Imp, Method, Sel};
+
+    /// Signature of the AppKit method we wrap. `C-unwind` so the
+    /// `NSException` thrown by the real `invalidate` can reach
+    /// `objc2::exception::catch`.
+    type InvalidateImp = unsafe extern "C-unwind" fn(*mut AnyObject, Sel);
+
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+    static ORIGINAL: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+
+    pub(super) fn install() {
+        if INSTALLED.load(Ordering::Acquire) {
+            return;
+        }
+        // Claim the install so two close events cannot swizzle twice
+        // (the second swap would store this wrapper as the "original").
+        if INSTALLED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        if !install_inner() {
+            INSTALLED.store(false, Ordering::Release);
+        }
+    }
+
+    // Each swap is already inside `unsafe`. Zed still reports
+    // `unsafe_op_in_unsafe_fn` on this function.
+    #[allow(unsafe_op_in_unsafe_fn)]
+    fn install_inner() -> bool {
+        // Only a method declared on this class. `instance_method` also
+        // returns a superclass method, and replacing that IMP would wrap
+        // every `invalidate` in the hierarchy. The class and its parent
+        // return the same Method pointer when this class does not
+        // override the selector.
+        let Some(method) = own_invalidate_method() else {
+            return false;
+        };
+
+        let current = method.implementation();
+        // Publish the original before swapping, so a re-entrant call
+        // cannot observe the wrapper with a null original.
+        ORIGINAL.store(imp_as_ptr(current), Ordering::Release);
+        let wrapper: extern "C" fn(*mut AnyObject, Sel) = guarded_invalidate;
+        #[allow(unsafe_op_in_unsafe_fn)]
+        let imp: Imp = unsafe { std::mem::transmute(wrapper) };
+        unsafe { method.set_implementation(imp) };
+        true
+    }
+
+    /// `Some` when `_NSTouchBarFinderObservation` declares `invalidate`
+    /// itself. `None` when the class is not registered yet, or the
+    /// selector is only inherited.
+    fn own_invalidate_method() -> Option<&'static Method> {
+        // Private AppKit class. Absent until AppKit (and, on some
+        // systems, TouchBarServer) has registered it.
+        let cls = AnyClass::get(c"_NSTouchBarFinderObservation")?;
+        let invalidate = Sel::register(c"invalidate");
+        let method = cls.instance_method(invalidate)?;
+        if let Some(parent) = cls.superclass() {
+            if let Some(inherited) = parent.instance_method(invalidate) {
+                if std::ptr::eq(method, inherited) {
+                    return None;
+                }
+            }
+        }
+        Some(method)
+    }
+
+    extern "C" fn guarded_invalidate(this: *mut AnyObject, cmd: Sel) {
+        let original = ORIGINAL.load(Ordering::Acquire);
+        if original.is_null() {
+            return;
+        }
+        let original: InvalidateImp = unsafe { std::mem::transmute(original) };
+        let caught = objc2::exception::catch(std::panic::AssertUnwindSafe(|| unsafe {
+            original(this, cmd);
+        }));
+        if let Err(exception) = caught {
+            // One fullscreen close hits this twice per view: the observer
+            // was already cleared when AccessKit restored the NSView class.
+            // That case is expected, so it stays quiet. Anything else from
+            // invalidate is not, and still gets one line.
+            let reason = exception
+                .as_ref()
+                .map(|exception| exception.to_string())
+                .unwrap_or_default();
+            if !reason.contains("not registered as an observer") {
+                eprintln!("[window] Touch Bar invalidate failed: {reason}");
+            }
+        }
+    }
+
+    fn imp_as_ptr(imp: Imp) -> *mut () {
+        unsafe { std::mem::transmute(imp) }
     }
 }

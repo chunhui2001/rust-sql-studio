@@ -169,6 +169,12 @@ impl EventEmitter<ObjectTreeEvent> for ObjectTree {}
 
 impl ObjectTree {
     pub fn databases_for_connection(&self, name: &str) -> Vec<String> {
+        self.connected_databases(name).unwrap_or_default()
+    }
+
+    /// Databases of a connected connection. `None` while it is disconnected
+    /// or still connecting. `Some` (possibly empty) once the schema has loaded.
+    pub fn connected_databases(&self, name: &str) -> Option<Vec<String>> {
         self.connections
             .iter()
             .find(|conn| conn.config.name == name)
@@ -181,7 +187,6 @@ impl ObjectTree {
                 ),
                 _ => None,
             })
-            .unwrap_or_default()
     }
 
     /// Connects a selected connection unless it is already connected or connecting.

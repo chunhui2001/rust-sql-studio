@@ -1,9 +1,10 @@
 //! System tray icon (menu-bar status item on macOS). The app lives in
-//! the tray: closing the window hides it (the process stays — see
-//! `QuitMode::Explicit` in `main`), and the tray brings the window
-//! back on demand or quits for real (as does Cmd+Q). The tray is
-//! created once at startup and kept alive in an App global so it
-//! survives the main window being closed.
+//! the tray: closing a windowed window hides it, closing a fullscreen
+//! window destroys it (the process stays — see `QuitMode::Explicit`
+//! in `main`), and the tray brings a window back on demand or quits
+//! for real (as does Cmd+Q). The tray is created once at startup and
+//! kept alive in an App global so it survives the main window being
+//! closed.
 //!
 //! `tray-icon` delivers events on a crossbeam channel from AppKit's
 //! thread; a GPUI task polls the channels and performs the actions on
@@ -13,14 +14,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::*;
-use tray_icon::menu::{Icon as MenuIcon, IconMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{
+    Icon as MenuIcon, IconMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem,
+    Submenu,
+};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 const SHOW_ID: &str = "tray-show-window";
 const QUIT_ID: &str = "tray-quit-app";
-/// Connection menu items carry their index into the name snapshot.
+/// Connection submenus carry their index into the name snapshot.
 const CONN_ID_PREFIX: &str = "tray-conn-";
 const EMPTY_CONN_ID: &str = "tray-conn-empty";
+/// Database items: `tray-db-{connection index}-{database index}`.
+const DB_ID_PREFIX: &str = "tray-db-";
 /// Menu layout: [show, separator, connections..., separator, quit].
 const SECTION_START: usize = 2;
 /// How often the tray/menu event channels are drained.
@@ -30,6 +36,7 @@ enum TrayAction {
     Show,
     Quit,
     ActivateIndex(usize),
+    ActivateDatabase(usize, usize),
 }
 
 /// Keeps the tray icon alive and its event pump running.
@@ -46,17 +53,18 @@ impl Global for TrayGlobal {}
 
 /// The dynamic part of the tray menu: the muda menu handle, how many
 /// items the connection section currently holds, the connection
-/// names those items map to (by index), which of them is the main
-/// window's active connection (shown with a check), and a connection
-/// the user picked before its workspace finished loading. Kept apart
-/// from `TrayGlobal` so the event pump (itself stored in `Tray`)
-/// never borrows its own container while running.
+/// names those items map to (by index), the databases under each
+/// (`None` until that connection has loaded a schema), which
+/// connection and database are active (shown with a check), and a
+/// pick made before its workspace finished loading.
 struct TrayMenuState {
     menu: Menu,
     section_items: usize,
     names: Vec<String>,
+    databases: Vec<Option<Vec<String>>>,
     active: Option<String>,
-    pending_activation: Option<String>,
+    active_database: Option<String>,
+    pending_activation: Option<(String, Option<String>)>,
 }
 
 struct TrayMenuGlobal(Option<TrayMenuState>);
@@ -97,9 +105,8 @@ impl Tray {
         // Menu-item icons go through muda's cross-platform Icon
         // (Win32 bitmap / GTK image / NSImage); a failed conversion
         // just leaves that item text-only.
-        let show_icon = MenuIcon::from_rgba(table_icon_rgba(), MENU_ICON_SIZE, MENU_ICON_SIZE).ok();
-        let quit_icon =
-            MenuIcon::from_rgba(power_icon_rgba(), MENU_ICON_SIZE, MENU_ICON_SIZE).ok();
+        let show_icon = MenuIcon::from_rgba(table_icon_rgba(), MENU_ICON_W, MENU_ICON_H).ok();
+        let quit_icon = MenuIcon::from_rgba(power_icon_rgba(), MENU_ICON_W, MENU_ICON_H).ok();
         menu.append(&IconMenuItem::with_id(
             SHOW_ID,
             "显示主窗口",
@@ -139,7 +146,9 @@ impl Tray {
             menu: menu_ref,
             section_items: 1, // the empty placeholder
             names: Vec::new(),
+            databases: Vec::new(),
             active: None,
+            active_database: None,
             pending_activation: None,
         })));
         let pump = cx.spawn(async move |cx| loop {
@@ -162,6 +171,24 @@ impl Tray {
                                 activate_connection_from_tray(cx, name);
                             }
                         }
+                        TrayAction::ActivateDatabase(conn_index, db_index) => {
+                            let picked = cx
+                                .try_global::<TrayMenuGlobal>()
+                                .and_then(|global| global.0.as_ref())
+                                .and_then(|state| {
+                                    let name = state.names.get(conn_index)?.clone();
+                                    let database = state
+                                        .databases
+                                        .get(conn_index)?
+                                        .as_ref()?
+                                        .get(db_index)?
+                                        .clone();
+                                    Some((name, database))
+                                });
+                            if let Some((name, database)) = picked {
+                                activate_database_from_tray(cx, name, database);
+                            }
+                        }
                     }
                 }
             });
@@ -173,13 +200,33 @@ impl Tray {
     }
 }
 
-/// Replaces the tray menu's connection section with `names` (in
-/// order). Called by the workspace whenever its saved-connection
-/// list changes, so the menu tracks in-app adds/removes without a
-/// restart. An empty list leaves a disabled placeholder.
-pub fn set_connections(cx: &mut App, names: Vec<String>) {
+/// Replaces the tray menu's connection section with `catalog` (in
+/// order). Each entry is the connection name and, once that
+/// connection has loaded a schema, its databases (`None` while it
+/// is still disconnected). Called by the workspace whenever its
+/// saved-connection list changes.
+pub fn set_connections(cx: &mut App, catalog: Vec<(String, Option<Vec<String>>)>) {
     update_menu_state(cx, |state| {
-        state.names = names;
+        state.names = catalog.iter().map(|(name, _)| name.clone()).collect();
+        state.databases = catalog.into_iter().map(|(_, databases)| databases).collect();
+        rebuild_connection_section(state);
+    });
+}
+
+/// Stores the databases of one connection and rebuilds its submenu.
+/// `None` means the connection is not connected.
+pub fn set_connection_databases(cx: &mut App, name: String, databases: Option<Vec<String>>) {
+    update_menu_state(cx, |state| {
+        let Some(index) = state.names.iter().position(|existing| existing == &name) else {
+            return;
+        };
+        if state.databases.get(index) == Some(&databases) {
+            return;
+        }
+        if index >= state.databases.len() {
+            state.databases.resize(index + 1, None);
+        }
+        state.databases[index] = databases;
         rebuild_connection_section(state);
     });
 }
@@ -195,6 +242,17 @@ pub fn set_active(cx: &mut App, active: Option<String>) {
             return;
         }
         state.active = active;
+        rebuild_connection_section(state);
+    });
+}
+
+/// Marks `database` as the open database under the active connection.
+pub fn set_active_database(cx: &mut App, database: Option<String>) {
+    update_menu_state(cx, |state| {
+        if state.active_database == database {
+            return;
+        }
+        state.active_database = database;
         rebuild_connection_section(state);
     });
 }
@@ -220,9 +278,9 @@ fn update_menu_state(cx: &mut App, update: impl FnOnce(&mut TrayMenuState)) {
     }
 }
 
-/// Rebuilds the items between the two separators from the state's
-/// name list: the active connection gets a check icon, the rest a
-/// transparent placeholder of the same size so titles stay aligned.
+/// Rebuilds the items between the two separators. A connection with
+/// databases is a submenu (hover opens them on the right). With
+/// nothing to list, it is a plain item: no secondary menu.
 fn rebuild_connection_section(state: &mut TrayMenuState) {
     for _ in 0..state.section_items {
         let _ = state.menu.remove_at(SECTION_START);
@@ -235,20 +293,46 @@ fn rebuild_connection_section(state: &mut TrayMenuState) {
         }
     } else {
         for (index, name) in state.names.iter().enumerate() {
+            let databases = state
+                .databases
+                .get(index)
+                .and_then(|databases| databases.as_ref())
+                .filter(|databases| !databases.is_empty());
             let pixels = if state.active.as_deref() == Some(name.as_str()) {
-                check_icon_rgba()
+                dot_icon_rgba()
             } else {
                 blank_icon_rgba()
             };
-            let icon = MenuIcon::from_rgba(pixels, MENU_ICON_SIZE, MENU_ICON_SIZE).ok();
-            let item = IconMenuItem::with_id(
-                format!("{CONN_ID_PREFIX}{index}"),
-                name,
-                true,
-                icon,
-                None,
-            );
-            if state.menu.insert(&item, SECTION_START + index).is_ok() {
+            let icon = MenuIcon::from_rgba(pixels, MENU_ICON_W, MENU_ICON_H).ok();
+            let inserted_ok = if let Some(databases) = databases {
+                let children = database_items(index, name, databases, state);
+                let refs: Vec<&dyn IsMenuItem> = children
+                    .iter()
+                    .map(|item| item as &dyn IsMenuItem)
+                    .collect();
+                match Submenu::with_id_and_items(
+                    format!("{CONN_ID_PREFIX}{index}"),
+                    name,
+                    true,
+                    &refs,
+                ) {
+                    Ok(submenu) => {
+                        submenu.set_icon(icon);
+                        state.menu.insert(&submenu, SECTION_START + index).is_ok()
+                    }
+                    Err(_) => false,
+                }
+            } else {
+                let item = IconMenuItem::with_id(
+                    format!("{CONN_ID_PREFIX}{index}"),
+                    name,
+                    true,
+                    icon,
+                    None,
+                );
+                state.menu.insert(&item, SECTION_START + index).is_ok()
+            };
+            if inserted_ok {
                 inserted += 1;
             } else {
                 break;
@@ -258,10 +342,38 @@ fn rebuild_connection_section(state: &mut TrayMenuState) {
     state.section_items = inserted;
 }
 
-/// Takes the connection picked from the tray before any workspace
-/// had loaded its connections (fresh-window race); the workspace
-/// consumes it on its first `ConnectionsChanged`.
-pub fn take_pending_activation(cx: &mut App) -> Option<String> {
+fn database_items(
+    conn_index: usize,
+    connection: &str,
+    databases: &[String],
+    state: &TrayMenuState,
+) -> Vec<IconMenuItem> {
+    databases
+        .iter()
+        .enumerate()
+        .map(|(db_index, database)| {
+            let checked = state.active.as_deref() == Some(connection)
+                && state.active_database.as_deref() == Some(database.as_str());
+            let pixels = if checked {
+                check_icon_rgba()
+            } else {
+                blank_icon_rgba()
+            };
+            let icon = MenuIcon::from_rgba(pixels, MENU_ICON_W, MENU_ICON_H).ok();
+            IconMenuItem::with_id(
+                format!("{DB_ID_PREFIX}{conn_index}-{db_index}"),
+                database,
+                true,
+                icon,
+                None,
+            )
+        })
+        .collect()
+}
+
+/// Takes the connection (and optional database) picked from the tray
+/// before any workspace had loaded its connections.
+pub fn take_pending_activation(cx: &mut App) -> Option<(String, Option<String>)> {
     if !cx.has_global::<TrayMenuGlobal>() {
         return None;
     }
@@ -333,7 +445,46 @@ fn activate_connection_from_tray(cx: &mut App, name: String) {
     if cx.has_global::<TrayMenuGlobal>() {
         cx.update_global::<TrayMenuGlobal, _>(|global, _cx| {
             if let Some(state) = global.0.as_mut() {
-                state.pending_activation = Some(name);
+                state.pending_activation = Some((name, None));
+            }
+        });
+    }
+}
+
+/// Like [`activate_connection_from_tray`], and selects `database`
+/// once that connection's schema is available.
+fn activate_database_from_tray(cx: &mut App, name: String, database: String) {
+    let had_window = !cx.windows().is_empty();
+    show_main_window(cx);
+    if had_window {
+        let workspace = cx
+            .try_global::<WorkspaceGlobal>()
+            .and_then(|global| global.0.clone())
+            .and_then(|weak| weak.upgrade());
+        if let Some(workspace) = workspace {
+            let delivered = cx
+                .windows()
+                .into_iter()
+                .next()
+                .map(|handle| {
+                    let picked = name.clone();
+                    let database = database.clone();
+                    handle.update(cx, |_root, window, cx| {
+                        workspace.update(cx, |workspace, cx| {
+                            workspace.open_tray_database(picked, database, window, cx);
+                        });
+                    })
+                })
+                .is_some_and(|result| result.is_ok());
+            if delivered {
+                return;
+            }
+        }
+    }
+    if cx.has_global::<TrayMenuGlobal>() {
+        cx.update_global::<TrayMenuGlobal, _>(|global, _cx| {
+            if let Some(state) = global.0.as_mut() {
+                state.pending_activation = Some((name, Some(database)));
             }
         });
     }
@@ -344,6 +495,16 @@ fn activate_connection_from_tray(cx: &mut App, name: String) {
 /// ids yield `None`.
 fn conn_index(id: &str) -> Option<usize> {
     id.strip_prefix(CONN_ID_PREFIX)?.parse().ok()
+}
+
+/// `(connection index, database index)` of a database menu item.
+fn db_pick(id: &str) -> Option<(usize, usize)> {
+    let rest = id.strip_prefix(DB_ID_PREFIX)?;
+    let (conn, database) = rest.split_once('-')?;
+    if conn.is_empty() || !conn.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some((conn.parse().ok()?, database.parse().ok()?))
 }
 
 /// Two macOS fix-ups for the (cross-platform, muda-set) menu-item
@@ -359,23 +520,30 @@ fn conn_index(id: &str) -> Option<usize> {
 ///    their black ink on the blue highlight. Marking them template
 ///    lets AppKit tint them per state (black normally, white when
 ///    highlighted or in dark menus) from the alpha mask.
-/// 3. The icon display size is pinned to 18pt so the glyphs
-///    measure like the menu icons of reference apps (e.g. Docker
-///    Desktop) instead of drifting with muda's conversion.
+/// 3. The icon is 14×18pt: full menu-icon height, but only as wide
+///    as the glyph. The bitmap is packed so the ink sits on the
+///    title side of that slot.
 ///
 /// Full background: docs/tray-menu-icons-macos27.md.
 #[cfg(target_os = "macos")]
 #[allow(unexpected_cfgs)] // objc's sel_impl! checks cfg(cargo-clippy) in our crate
 fn fix_up_menu_item_images(menu: &Menu) {
-    use objc::runtime::{BOOL, Object, YES};
-    use objc::{msg_send, sel, sel_impl};
+    use objc::runtime::Object;
     use tray_icon::menu::ContextMenu as _;
 
+    let ns_menu = menu.ns_menu() as *mut Object;
+    if !ns_menu.is_null() {
+        fix_up_ns_menu(ns_menu);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unexpected_cfgs)]
+fn fix_up_ns_menu(ns_menu: *mut objc::runtime::Object) {
+    use objc::runtime::{BOOL, Object, YES};
+    use objc::{msg_send, sel, sel_impl};
+
     unsafe {
-        let ns_menu = menu.ns_menu() as *mut Object;
-        if ns_menu.is_null() {
-            return;
-        }
         let items: *mut Object = msg_send![ns_menu, itemArray];
         if items.is_null() {
             return;
@@ -386,30 +554,36 @@ fn fix_up_menu_item_images(menu: &Menu) {
             let image: *mut Object = msg_send![item, image];
             if !image.is_null() {
                 let _: () = msg_send![image, setTemplate: YES];
-                // 18pt slot (explicitly pinned; also muda's cap):
-                // the glyph then measures like Docker's menu icons.
-                // The 36px representation keeps it Retina-crisp.
                 let _: () = msg_send![
                     image,
-                    setSize: NsSize { width: 18., height: 18. }
+                    setSize: NsSize {
+                        width: MENU_ICON_W as f64 / 2.,
+                        height: MENU_ICON_H as f64 / 2.,
+                    }
                 ];
             }
-            // NSMenuItemImageVisibilityVisible; macOS 27+ only.
             let responds: BOOL =
                 msg_send![item, respondsToSelector: sel!(setPreferredImageVisibility:)];
             if responds == YES {
                 let _: () = msg_send![item, setPreferredImageVisibility: 1isize];
             }
+            let submenu: *mut Object = msg_send![item, submenu];
+            if !submenu.is_null() {
+                fix_up_ns_menu(submenu);
+            }
         }
     }
 }
 
-/// Activates the main window if one is open (possibly minimized);
-/// otherwise opens a fresh one.
+/// Activates the main window if one is open (possibly minimized or
+/// hidden). A fullscreen red-close destroys the window, so this
+/// opens a fresh windowed one.
 fn show_main_window(cx: &mut App) {
     cx.activate(true);
     if let Some(handle) = cx.windows().into_iter().next() {
-        let _ = handle.update(cx, |_, window, _| window.activate_window());
+        let _ = handle.update(cx, |_, window, _cx| {
+            window.activate_window();
+        });
     } else {
         crate::app::open_main_window(cx);
     }
@@ -427,7 +601,9 @@ fn drain_actions() -> Vec<TrayAction> {
             SHOW_ID => actions.push(TrayAction::Show),
             QUIT_ID => actions.push(TrayAction::Quit),
             _ => {
-                if let Some(index) = conn_index(id) {
+                if let Some((conn_index, db_index)) = db_pick(id) {
+                    actions.push(TrayAction::ActivateDatabase(conn_index, db_index));
+                } else if let Some(index) = conn_index(id) {
                     actions.push(TrayAction::ActivateIndex(index));
                 }
             }
@@ -496,16 +672,22 @@ fn render_icon(size: u32, rgb: (u8, u8, u8)) -> Vec<u8> {
     rasterize(size, rgb, |x, y| glyph(x / scale, y / scale))
 }
 
-/// Menu-item icons render at most 18pt tall on macOS; 36px is @2x.
-const MENU_ICON_SIZE: u32 = 36;
+/// Square @2x raster the glyphs are drawn into, before they are
+/// shifted to sit against the menu title.
+const MENU_GLYPH_PX: u32 = 36;
+/// Packed menu bitmap (@2x): 14×18pt. Narrower than the old 18pt
+/// square so the glyph is next to the title; height stays on the
+/// menu-icon cap.
+const MENU_ICON_W: u32 = 28;
+const MENU_ICON_H: u32 = 36;
 
 /// Table-grid glyph for the Show menu item (the "B" candidate from
 /// the tray-glyph comparison; the tray icon itself keeps the "A"
 /// database cylinder): a rounded-square silhouette in the 88pt
 /// design space with a header band and a two-column split cut out.
 fn table_icon_rgba() -> Vec<u8> {
-    let scale = MENU_ICON_SIZE as f32 / ICON_SIZE as f32;
-    rasterize(MENU_ICON_SIZE, (0, 0, 0), |px, py| {
+    let scale = MENU_GLYPH_PX as f32 / ICON_SIZE as f32;
+    pack_against_title(&rasterize(MENU_GLYPH_PX, (0, 0, 0), |px, py| {
         let (x, y) = (px / scale, py / scale);
         // Rounded rect x 18..70, y 20..68, radius 8: distance to the
         // core rect (shrunk by the radius) must stay within it.
@@ -515,10 +697,19 @@ fn table_icon_rgba() -> Vec<u8> {
         // below it.
         let cut = (33.0..37.0).contains(&y) || ((42.0..46.0).contains(&x) && y >= 37.0);
         inside && !cut
-    })
+    }))
 }
 
-/// Check mark shown next to the tray menu's active connection.
+/// Filled dot shown next to the tray menu's active connection.
+fn dot_icon_rgba() -> Vec<u8> {
+    let (cx, cy, r) = (18., 18., 5.);
+    pack_against_title(&rasterize(MENU_GLYPH_PX, (0, 0, 0), |x, y| {
+        let (dx, dy) = (x - cx, y - cy);
+        dx * dx + dy * dy <= r * r
+    }))
+}
+
+/// Check mark shown next to the active database in a connection submenu.
 fn check_icon_rgba() -> Vec<u8> {
     // Distance from a point to a segment, for stroking the two legs.
     let segment = |x: f32, y: f32, a: (f32, f32), b: (f32, f32)| {
@@ -527,23 +718,23 @@ fn check_icon_rgba() -> Vec<u8> {
         let (px, py) = (a.0 + t * dx - x, a.1 + t * dy - y);
         (px * px + py * py).sqrt()
     };
-    rasterize(MENU_ICON_SIZE, (0, 0, 0), |x, y| {
+    pack_against_title(&rasterize(MENU_GLYPH_PX, (0, 0, 0), |x, y| {
         segment(x, y, (8., 19.5), (16., 27.5)) <= 1.5
             || segment(x, y, (16., 27.5), (28., 11.)) <= 1.5
-    })
+    }))
 }
 
 /// Fully transparent menu-item icon: reserves the same slot as the
-/// check mark so connection titles stay aligned.
+/// selection mark so titles in that menu stay aligned.
 fn blank_icon_rgba() -> Vec<u8> {
-    vec![0; (MENU_ICON_SIZE * MENU_ICON_SIZE * 4) as usize]
+    vec![0; (MENU_ICON_W * MENU_ICON_H * 4) as usize]
 }
 
 /// Power symbol for the Quit menu item: a ring with a gap at the top
 /// plus the stem through it, stroked via distance tests.
 fn power_icon_rgba() -> Vec<u8> {
     let (cx, cy, r, half) = (18., 19., 9.5, 1.2);
-    rasterize(MENU_ICON_SIZE, (0, 0, 0), |x, y| {
+    pack_against_title(&rasterize(MENU_GLYPH_PX, (0, 0, 0), |x, y| {
         let (dx, dy) = (x - cx, y - cy);
         let dist = (dx * dx + dy * dy).sqrt();
         // Ring, leaving a ±35° gap at the top for the stem.
@@ -551,7 +742,47 @@ fn power_icon_rgba() -> Vec<u8> {
         let ring = (dist - r).abs() <= half && angle_from_top > 0.61;
         let stem = (x - cx).abs() <= half && (6.0..=17.5).contains(&y);
         ring || stem
-    })
+    }))
+}
+
+/// Moves a square glyph raster so its ink sits on the right edge of
+/// the narrower menu-icon slot, next to the item title.
+fn pack_against_title(src: &[u8]) -> Vec<u8> {
+    let size = MENU_GLYPH_PX as usize;
+    let width = MENU_ICON_W as usize;
+    let height = MENU_ICON_H as usize;
+    let mut dst = vec![0u8; width * height * 4];
+    let mut max_x = 0usize;
+    let mut any = false;
+    for y in 0..size {
+        for x in 0..size {
+            if src[(y * size + x) * 4 + 3] > 0 {
+                any = true;
+                max_x = max_x.max(x);
+            }
+        }
+    }
+    if !any {
+        return dst;
+    }
+    // One pixel of clear space so the ink is not clipped by the image edge.
+    let target_right = width.saturating_sub(2);
+    let dx = target_right as isize - max_x as isize;
+    for y in 0..size.min(height) {
+        for x in 0..size {
+            let nx = x as isize + dx;
+            if nx < 0 || nx >= width as isize {
+                continue;
+            }
+            let si = (y * size + x) * 4;
+            if src[si + 3] == 0 {
+                continue;
+            }
+            let di = (y * width + nx as usize) * 4;
+            dst[di..di + 4].copy_from_slice(&src[si..si + 4]);
+        }
+    }
+    dst
 }
 
 /// Shared 4x4-supersampling rasterizer: design-space shape test with
@@ -577,7 +808,10 @@ fn rasterize(size: u32, rgb: (u8, u8, u8), glyph: impl Fn(f32, f32) -> bool) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{blank_icon_rgba, check_icon_rgba, conn_index};
+    use super::{
+        blank_icon_rgba, check_icon_rgba, conn_index, db_pick, dot_icon_rgba, power_icon_rgba,
+        table_icon_rgba, MENU_ICON_H, MENU_ICON_W,
+    };
 
     #[test]
     fn parses_connection_indices() {
@@ -588,7 +822,32 @@ mod tests {
     #[test]
     fn check_glyph_has_ink_and_blank_is_clear() {
         assert!(check_icon_rgba().chunks_exact(4).any(|pixel| pixel[3] > 0));
+        assert!(dot_icon_rgba().chunks_exact(4).any(|pixel| pixel[3] > 0));
         assert!(blank_icon_rgba().iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn glyphs_sit_against_the_title() {
+        for icon in [
+            dot_icon_rgba(),
+            check_icon_rgba(),
+            table_icon_rgba(),
+            power_icon_rgba(),
+        ] {
+            let mut min_x = MENU_ICON_W;
+            let mut max_x = 0;
+            for y in 0..MENU_ICON_H {
+                for x in 0..MENU_ICON_W {
+                    let alpha = icon[((y * MENU_ICON_W + x) * 4 + 3) as usize];
+                    if alpha > 0 {
+                        min_x = min_x.min(x);
+                        max_x = max_x.max(x);
+                    }
+                }
+            }
+            assert!(max_x + 2 >= MENU_ICON_W, "glyph stops at x={max_x}");
+            assert!(min_x > 0, "glyph is clipped at the left edge");
+        }
     }
 
     #[test]
@@ -597,5 +856,14 @@ mod tests {
         assert_eq!(conn_index("tray-show-window"), None);
         assert_eq!(conn_index("tray-conn-"), None);
         assert_eq!(conn_index("tray-conn--1"), None);
+        assert_eq!(db_pick("tray-db-empty-0"), None);
+        assert_eq!(db_pick("tray-db-none-1"), None);
+        assert_eq!(db_pick("tray-conn-0"), None);
+    }
+
+    #[test]
+    fn parses_database_indices() {
+        assert_eq!(db_pick("tray-db-0-0"), Some((0, 0)));
+        assert_eq!(db_pick("tray-db-12-3"), Some((12, 3)));
     }
 }

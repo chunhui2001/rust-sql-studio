@@ -114,6 +114,8 @@ pub struct Workspace {
     main_tab: MainTab,
     active_connection: Option<String>,
     selected_database: Option<SelectedDatabase>,
+    /// Database chosen from the tray before that connection finished connecting.
+    tray_pending_database: Option<(String, String)>,
     connection_picker: Entity<ComboboxState<SearchableVec<SharedString>>>,
     database_picker: Entity<ComboboxState<SearchableVec<SharedString>>>,
     query_task: Option<Task<()>>,
@@ -379,13 +381,30 @@ impl Workspace {
                         this.select_database(selected.clone(), window, cx)
                     }
                     ObjectTreeEvent::ConnectionReady { name, databases } => {
+                        let loaded = this
+                            .object_tree
+                            .read(cx)
+                            .connected_databases(name.as_ref());
+                        crate::ui::tray::set_connection_databases(cx, name.to_string(), loaded);
+                        let pending_db = match this.tray_pending_database.clone() {
+                            Some((connection, database)) if connection == name.as_ref() => {
+                                this.tray_pending_database = None;
+                                Some(database)
+                            }
+                            _ => None,
+                        };
                         if this.active_connection.as_deref() == Some(name.as_ref()) {
-                            let preferred = this
-                                .selected_database
-                                .as_ref()
-                                .filter(|selected| selected.config.name == name.as_ref())
-                                .map(|selected| selected.database.to_string())
+                            let preferred = pending_db
                                 .filter(|database| databases.iter().any(|name| name == database))
+                                .or_else(|| {
+                                    this.selected_database
+                                        .as_ref()
+                                        .filter(|selected| selected.config.name == name.as_ref())
+                                        .map(|selected| selected.database.to_string())
+                                        .filter(|database| {
+                                            databases.iter().any(|name| name == database)
+                                        })
+                                })
                                 .or_else(|| databases.first().cloned());
                             if let Some(database) = preferred {
                                 this.update_database_picker(
@@ -402,19 +421,30 @@ impl Workspace {
                     }
                     ObjectTreeEvent::ConnectionsChanged(names) => {
                         this.update_connection_picker(names.clone(), window, cx);
-                        // Keep the tray menu's connection section in
-                        // sync, and consume a tray pick made before
-                        // this workspace had loaded its connections.
-                        crate::ui::tray::set_connections(cx, names.clone());
+                        let catalog = names
+                            .iter()
+                            .map(|name| {
+                                let databases =
+                                    this.object_tree.read(cx).connected_databases(name);
+                                (name.clone(), databases)
+                            })
+                            .collect();
+                        crate::ui::tray::set_connections(cx, catalog);
                         crate::ui::tray::set_active(cx, this.active_connection.clone());
-                        if let Some(pending) =
+                        if let Some((pending, database)) =
                             crate::ui::tray::take_pending_activation(cx)
                             && names.iter().any(|name| name == &pending)
                         {
-                            this.activate_connection(pending, window, cx);
+                            if let Some(database) = database {
+                                this.open_tray_database(pending, database, window, cx);
+                            } else {
+                                this.activate_connection(pending, window, cx);
+                            }
                         }
                     }
                     ObjectTreeEvent::ConnectionDatabasesChanged { name, databases } => {
+                        let loaded = this.object_tree.read(cx).connected_databases(name.as_ref());
+                        crate::ui::tray::set_connection_databases(cx, name.to_string(), loaded);
                         if this.active_connection.as_deref() == Some(name.as_ref()) {
                             if databases.is_empty()
                                 && this
@@ -423,6 +453,7 @@ impl Workspace {
                                     .is_some_and(|selected| selected.config.name == name.as_ref())
                             {
                                 this.selected_database = None;
+                                crate::ui::tray::set_active_database(cx, None);
                                 cx.notify();
                             }
                             this.update_database_picker(databases.clone(), None, window, cx);
@@ -476,6 +507,7 @@ impl Workspace {
             main_tab: MainTab::Editor,
             active_connection: None,
             selected_database: None,
+            tray_pending_database: None,
             connection_picker,
             database_picker,
             query_task: None,
@@ -567,6 +599,8 @@ impl Workspace {
             self.active_connection = Some(selected.config.name.clone());
             crate::ui::tray::set_active(cx, self.active_connection.clone());
         }
+        let active_database = selected.as_ref().map(|selected| selected.database.to_string());
+        crate::ui::tray::set_active_database(cx, active_database);
         self.selected_database = selected;
         // Keep editor completion pointed at the same connection + database.
         let completion_context = self
@@ -613,6 +647,7 @@ impl Workspace {
         crate::ui::tray::set_active(cx, Some(name.clone()));
         if switching {
             self.selected_database = None;
+            crate::ui::tray::set_active_database(cx, None);
         }
         let connection_value: SharedString = name.clone().into();
         self.connection_picker.update(cx, |picker, cx| {
@@ -628,6 +663,39 @@ impl Workspace {
             self.object_tree
                 .update(cx, |tree, cx| tree.activate_connection(&name, window, cx));
             cx.notify();
+        }
+    }
+
+    /// Opens `database` on `name`. Connects first when that connection
+    /// has not loaded a schema yet, then selects the database.
+    pub(crate) fn open_tray_database(
+        &mut self,
+        name: String,
+        database: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let connected = self
+            .object_tree
+            .read(cx)
+            .connected_databases(&name)
+            .is_some_and(|databases| databases.iter().any(|existing| existing == &database));
+        if connected {
+            self.tray_pending_database = None;
+            self.active_connection = Some(name.clone());
+            crate::ui::tray::set_active(cx, Some(name.clone()));
+            self.object_tree
+                .update(cx, |tree, cx| tree.select_database(&name, &database, cx));
+            return;
+        }
+        if self
+            .object_tree
+            .read(cx)
+            .connected_databases(&name)
+            .is_none()
+        {
+            self.tray_pending_database = Some((name.clone(), database));
+            self.activate_connection(name, window, cx);
         }
     }
 
@@ -658,6 +726,7 @@ impl Workspace {
         if self.active_connection.is_some() && selected.is_empty() {
             self.active_connection = None;
             crate::ui::tray::set_active(cx, None);
+            crate::ui::tray::set_active_database(cx, None);
             self.selected_database = None;
             self.update_database_picker(Vec::new(), None, window, cx);
         }

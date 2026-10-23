@@ -18,9 +18,12 @@ sqlformat = "0.5"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-smol", "tls-rustls", "mysql", "postgres", "sqlite"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
-# For hiding the NSWindow via orderOut instead of closing it (closing
-# crashes in GPUI's window teardown on current macOS); both already
-# transitive dependencies of GPUI.
+# For hiding a windowed NSWindow via orderOut instead of closing it.
+# A native-fullscreen window is closed for real so AppKit can tear
+# down its Space. That teardown makes AppKit throw from
+# _NSTouchBarFinderObservation; objc2's exception feature catches it.
+# objc and raw-window-handle are already transitive dependencies of GPUI.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc = "0.2"
+objc2 = { version = "0.6", features = ["exception"] }
 raw-window-handle = "0.6"

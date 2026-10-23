@@ -17,5 +17,5 @@ build0:
 	mv target/release/$(APP_NAME) target/release/$(DIST_NAME)
 
 up0:
-	mv ./target/release/$(DIST_NAME) ./
+	@mv ./target/release/$(DIST_NAME) ./ 2>&1 | true
 	./$(DIST_NAME)
