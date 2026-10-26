@@ -577,8 +577,8 @@ fn fix_up_ns_menu(ns_menu: *mut objc::runtime::Object) {
 
 /// Activates the main window if one is open (possibly minimized or
 /// hidden). A fullscreen red-close destroys the window, so this
-/// opens a fresh windowed one.
-fn show_main_window(cx: &mut App) {
+/// opens a fresh windowed one. Used by the tray and by a Dock click.
+pub(crate) fn show_main_window(cx: &mut App) {
     cx.activate(true);
     if let Some(handle) = cx.windows().into_iter().next() {
         let _ = handle.update(cx, |_, window, _cx| {

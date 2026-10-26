@@ -19,3 +19,7 @@ build0:
 up0:
 	@mv ./target/release/$(DIST_NAME) ./ 2>&1 | true
 	./$(DIST_NAME)
+
+# macOS app bundle, drag-to-Applications disk image, and .pkg installer, under dist/.
+package:
+	sh packaging/macos/package.sh
