@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Rust SQL Studio — 纯 Rust 原生数据库工作台</title>
+  <meta name="description" content="GPUI 原生桌面 SQL 客户端。支持 MySQL、PostgreSQL、SQLite。连接管理、结构浏览、SQL 编辑、查询结果与表结构编辑。" />
+  <link rel="canonical" href="https://chunhui2001.github.io/rust-sql-studio/" />
+  <style>
+    :root {
+      --bg: #0b1215;
+      --bg-2: #10191d;
+      --surface: #162228;
+      --surface-2: #1b2a31;
+      --line: #2a3d45;
+      --text: #e8eef0;
+      --muted: #8aa0a8;
+      --accent: #2ab3c9;
+      --accent-2: #0c5c7a;
+      --done: #3dcc8c;
+      --next: #e0b44a;
+      --todo: #6b8088;
+      --shadow: 0 24px 80px rgba(0, 0, 0, .35);
+      --radius: 16px;
+      --max: 1080px;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+      background: radial-gradient(1200px 600px at 10% -10%, #14343f 0%, transparent 55%),
+                  radial-gradient(900px 500px at 100% 0%, #0c5c7a33 0%, transparent 50%),
+                  var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .wrap { width: min(var(--max), calc(100% - 40px)); margin: 0 auto; }
+    header.nav {
+      position: sticky; top: 0; z-index: 10;
+      backdrop-filter: blur(16px);
+      background: color-mix(in srgb, var(--bg) 78%, transparent);
+      border-bottom: 1px solid var(--line);
+    }
+    .nav-inner {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 14px 0; gap: 16px;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; color: var(--text); font-weight: 650; }
+    .brand:hover { text-decoration: none; }
+    .mark {
+      width: 28px; height: 28px; border-radius: 8px;
+      background: var(--accent-2);
+      display: grid; place-items: center;
+    }
+    .nav-links { display: flex; gap: 18px; align-items: center; font-size: 14px; }
+    .nav-links a { color: var(--muted); }
+    .nav-links a:hover { color: var(--text); text-decoration: none; }
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+      border-radius: 999px; padding: 10px 16px; font-weight: 600; font-size: 14px;
+      border: 1px solid transparent; text-decoration: none !important;
+    }
+    .btn-primary { background: var(--accent); color: #062026; }
+    .btn-ghost { background: transparent; color: var(--text); border-color: var(--line); }
+    .btn:hover { filter: brightness(1.08); }
+    .hero { padding: 72px 0 40px; }
+    .kicker {
+      color: var(--accent); letter-spacing: .12em; text-transform: uppercase;
+      font-size: 12px; font-weight: 700;
+    }
+    h1 { font-size: clamp(36px, 5vw, 56px); line-height: 1.1; margin: 12px 0 16px; letter-spacing: -0.03em; }
+    .lede { font-size: 18px; color: var(--muted); max-width: 640px; }
+    .cta { display: flex; flex-wrap: wrap; gap: 12px; margin: 28px 0 18px; }
+    .meta { color: var(--muted); font-size: 14px; }
+    .shot {
+      margin: 36px 0 8px; border: 1px solid var(--line); border-radius: var(--radius);
+      overflow: hidden; background: #f6f7f8; box-shadow: var(--shadow);
+    }
+    .shot img { display: block; width: 100%; height: auto; }
+    .caption { color: var(--muted); font-size: 13px; margin-bottom: 48px; }
+    section { padding: 28px 0 12px; }
+    h2 { font-size: 28px; letter-spacing: -0.03em; margin: 0 0 8px; }
+    .section-lead { color: var(--muted); margin: 0 0 24px; }
+    .grid { display: grid; gap: 14px; }
+    .cards-3 { grid-template-columns: repeat(3, 1fr); }
+    .cards-2 { grid-template-columns: repeat(2, 1fr); }
+    .card {
+      background: linear-gradient(180deg, var(--surface), var(--bg-2));
+      border: 1px solid var(--line); border-radius: 14px; padding: 18px 18px 14px;
+    }
+    .card h3 { margin: 0 0 8px; font-size: 16px; }
+    .card p, .card li { color: var(--muted); font-size: 14px; }
+    .card ul { margin: 0; padding-left: 18px; }
+    .status { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 700; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; }
+    .done { color: var(--done); } .done .dot { background: var(--done); }
+    .next { color: var(--next); } .next .dot { background: var(--next); }
+    .todo { color: var(--todo); } .todo .dot { background: var(--todo); }
+    table.stack {
+      width: 100%; border-collapse: collapse; font-size: 14px;
+      background: var(--surface); border: 1px solid var(--line); border-radius: 14px; overflow: hidden;
+    }
+    table.stack th, table.stack td { text-align: left; padding: 12px 14px; border-bottom: 1px solid var(--line); }
+    table.stack th { color: var(--muted); font-weight: 600; background: var(--surface-2); }
+    table.stack tr:last-child td { border-bottom: 0; }
+    .arch {
+      display: grid; gap: 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px;
+    }
+    .arch-row {
+      border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px;
+      background: var(--surface);
+    }
+    .arch-row strong { display: block; margin-bottom: 4px; font-family: inherit; }
+    .arch-row span { color: var(--muted); }
+    .layers { display: grid; gap: 8px; }
+    .progress {
+      height: 8px; background: #22343b; border-radius: 999px; overflow: hidden; margin: 8px 0 4px;
+    }
+    .progress > i { display: block; height: 100%; background: var(--accent); }
+    .dl {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 12px;
+    }
+    .dl a.pkg {
+      display: block; padding: 16px 18px; border: 1px solid var(--line); border-radius: 14px;
+      background: var(--surface); color: var(--text); text-decoration: none;
+    }
+    .dl a.pkg:hover { border-color: var(--accent); }
+    .dl small { color: var(--muted); display: block; margin-top: 4px; }
+    footer {
+      border-top: 1px solid var(--line); margin-top: 56px; padding: 28px 0 48px;
+      color: var(--muted); font-size: 14px;
+      display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    }
+    @media (max-width: 800px) {
+      .cards-3, .cards-2, .dl { grid-template-columns: 1fr; }
+      .nav-links { display: none; }
+      h1 { font-size: 34px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="nav">
+    <div class="wrap nav-inner">
+      <a class="brand" href="#top">
+        <span class="mark" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 88 88" fill="none">
+            <ellipse cx="44" cy="24" rx="26" ry="11" stroke="#fff" stroke-width="4"/>
+            <path d="M18 24v38c0 6 11.6 11 26 11s26-5 26-11V24" stroke="#fff" stroke-width="4"/>
+          </svg>
+        </span>
+        Rust SQL Studio
+      </a>
+      <nav class="nav-links">
+        <a href="#features">功能</a>
+        <a href="#stack">技术栈</a>
+        <a href="#architecture">架构</a>
+        <a href="#roadmap">路线图</a>
+        <a href="#download">下载</a>
+        <a href="https://github.com/chunhui2001/rust-sql-studio">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap" id="top">
+    <section class="hero">
+      <div class="kicker">v0.1.0 · macOS</div>
+      <h1>纯 Rust 原生数据库工作台</h1>
+      <p class="lede">
+        用 GPUI 构建，不使用网页或 WebView。连接 MySQL、PostgreSQL 与 SQLite，
+        在同一窗口里浏览结构、编写 SQL、查看结果、编辑表结构。
+      </p>
+      <div class="cta">
+        <a class="btn btn-primary" href="#download">下载 0.1.0</a>
+        <a class="btn btn-ghost" href="https://github.com/chunhui2001/rust-sql-studio">查看源码</a>
+      </div>
+      <p class="meta">Apple Silicon 与 Intel 均提供 `.dmg` / `.pkg` · 需要 macOS 12+</p>
+      <figure class="shot">
+        <img src="mvp-layout.png" alt="Rust SQL Studio 工作区布局：数据源、SQL 编辑器、查询结果" />
+      </figure>
+      <p class="caption">工作区布局示意：左侧数据源与历史，右侧编辑器与结果面板。实际界面会随主题与连接而变化。</p>
+    </section>
+
+    <section id="features">
+      <h2>功能与完成状态</h2>
+      <p class="section-lead">0.1.0 已覆盖日常查询工作流。图例：
+        <span class="status done"><i class="dot"></i>已完成</span>
+        · <span class="status next"><i class="dot"></i>进行中</span>
+        · <span class="status todo"><i class="dot"></i>规划中</span>
+      </p>
+      <div class="grid cards-3">
+        <article class="card">
+          <h3>连接管理 <span class="status done"><i class="dot"></i>已完成</span></h3>
+          <ul>
+            <li>新建 / 编辑 / 删除连接，测试连通性</li>
+            <li>MySQL、PostgreSQL、SQLite 文件路径</li>
+            <li>可选保存密码到本地 SQLite</li>
+            <li>记住上次连接、数据库与编辑器位置</li>
+          </ul>
+        </article>
+        <article class="card">
+          <h3>对象浏览器 <span class="status done"><i class="dot"></i>已完成</span></h3>
+          <ul>
+            <li>连接 → 数据库 → 表 → 列，按需加载字段</li>
+            <li>主键 / 唯一约束图标，搜索表与列</li>
+            <li>双击打开表，拖拽表名或列名到编辑器</li>
+            <li>系统托盘切换连接并唤起窗口</li>
+          </ul>
+        </article>
+        <article class="card">
+          <h3>SQL 编辑器 <span class="status done"><i class="dot"></i>已完成</span></h3>
+          <ul>
+            <li>行号、当前行高亮、Tree-sitter 语法高亮</li>
+            <li>运行当前语句或选区，多语句拆分</li>
+            <li>格式化、注释、关键字 / 表 / 列补全</li>
+            <li>SQL 变量替换</li>
+          </ul>
+        </article>
+        <article class="card">
+          <h3>查询结果 <span class="status done"><i class="dot"></i>已完成</span></h3>
+          <ul>
+            <li>结果集、执行计划、AST、历史、收藏</li>
+            <li>表头筛选、排序、列显隐、单元格编辑</li>
+            <li>插入 / 更新 / 删除行（按主键）</li>
+            <li>导出 CSV、SQL、Excel</li>
+          </ul>
+        </article>
+        <article class="card">
+          <h3>表结构 <span class="status done"><i class="dot"></i>已完成</span></h3>
+          <ul>
+            <li>查看并编辑列、索引、注释</li>
+            <li>生成 ALTER / CREATE TABLE SQL</li>
+            <li>右键新建表、删除表、刷新字段</li>
+            <li>待执行 SQL 面板，确认后再跑 DDL</li>
+          </ul>
+        </article>
+        <article class="card">
+          <h3>工作区 <span class="status done"><i class="dot"></i>已完成</span></h3>
+          <ul>
+            <li>侧栏、详情、终端面板显隐可持久化</li>
+            <li>结果表与主区域全屏</li>
+            <li>macOS 托盘常驻，关闭窗口不退出</li>
+            <li>Apple Silicon / Intel 安装包</li>
+          </ul>
+        </article>
+      </div>
+    </section>
+
+    <section id="stack">
+      <h2>技术栈</h2>
+      <p class="section-lead">与仓库 <code>Cargo.toml</code> 一致，避免把规划里的备选库写成现状。</p>
+      <table class="stack">
+        <thead>
+          <tr><th>层</th><th>选型</th><th>用途</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>GUI</td><td>gpui-kit 0.7（GPUI）</td><td>原生窗口、布局、表格、编辑器</td></tr>
+          <tr><td>SQL 高亮</td><td>Tree-sitter SQL</td><td>编辑过程中的增量语法着色</td></tr>
+          <tr><td>SQL 格式化</td><td>sqlformat</td><td>按方言重排 SQL 文本</td></tr>
+          <tr><td>数据库</td><td>sqlx 0.9（mysql / postgres / sqlite）</td><td>连接、查询、元数据</td></tr>
+          <tr><td>异步</td><td>sqlx runtime-smol + GPUI executor</td><td>查询不阻塞 UI 线程</td></tr>
+          <tr><td>本地存储</td><td>用户目录下 SQLite（sqlx）</td><td>连接、历史、收藏、面板布局</td></tr>
+          <tr><td>系统托盘</td><td>tray-icon</td><td>macOS 菜单与连接切换</td></tr>
+          <tr><td>导出</td><td>自研 CSV / SQL / xlsx（zip）</td><td>结果集落地</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section id="architecture">
+      <h2>项目架构</h2>
+      <p class="section-lead">模块化单体：UI、SQL 核心与数据库适配分层，进程内协作。</p>
+      <div class="arch layers">
+        <div class="arch-row">
+          <strong>原生 UI · <code>src/ui/</code></strong>
+          <span>workspace · object_tree · sql_editor · result_panel / result_grid · table_structure · tray</span>
+        </div>
+        <div class="arch-row">
+          <strong>应用服务 · <code>src/app.rs</code> · <code>src/store/</code></strong>
+          <span>窗口生命周期、快捷键、本地 SQLite、会话恢复</span>
+        </div>
+        <div class="arch-row">
+          <strong>SQL 核心 · <code>src/sql/</code></strong>
+          <span>statements · formatter · completion · filter_sql · alter / create · row_update</span>
+        </div>
+        <div class="arch-row">
+          <strong>数据库适配 · <code>src/db/</code></strong>
+          <span>sqlx：MySQL information_schema · PostgreSQL catalogs · SQLite PRAGMA</span>
+        </div>
+      </div>
+    </section>
+
+    <section id="roadmap">
+      <h2>开发路线图</h2>
+      <p class="section-lead">0.1.0 完成日常查询与表结构编辑。后续按平台与连接安全能力推进。</p>
+      <div class="grid cards-2">
+        <article class="card">
+          <h3>01 基础工程与编辑器 <span class="status done"><i class="dot"></i>完成</span></h3>
+          <div class="progress"><i style="width:100%"></i></div>
+          <p>GPUI 窗口、SQL 编辑器、行号、高亮、格式化、多语句解析。</p>
+        </article>
+        <article class="card">
+          <h3>02 连接与结构浏览 <span class="status done"><i class="dot"></i>完成</span></h3>
+          <div class="progress"><i style="width:100%"></i></div>
+          <p>三种数据库连接、对象树、字段/主键/索引、表结构面板。</p>
+        </article>
+        <article class="card">
+          <h3>03 查询执行与结果表 <span class="status done"><i class="dot"></i>完成</span></h3>
+          <div class="progress"><i style="width:100%"></i></div>
+          <p>异步执行、筛选排序、行编辑、CSV/SQL/Excel 导出、执行计划。</p>
+        </article>
+        <article class="card">
+          <h3>04 补全、历史与 DDL <span class="status done"><i class="dot"></i>完成</span></h3>
+          <div class="progress"><i style="width:100%"></i></div>
+          <p>元数据补全、历史与收藏、ALTER/CREATE 生成、托盘与 macOS 安装包。</p>
+        </article>
+        <article class="card">
+          <h3>05 连接安全与稳定性 <span class="status next"><i class="dot"></i>下一步</span></h3>
+          <div class="progress"><i style="width:15%"></i></div>
+          <p>SSH 隧道、TLS、只读模式、查询取消传到服务器、危险 DDL 确认强化。</p>
+        </article>
+        <article class="card">
+          <h3>06 跨平台与生态 <span class="status todo"><i class="dot"></i>规划</span></h3>
+          <div class="progress"><i style="width:8%"></i></div>
+          <p>Linux / Windows 安装包、ER 图、权限管理、备份迁移、代码签名与公证。</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="download">
+      <h2>下载 v0.1.0</h2>
+      <p class="section-lead">从 GitHub Releases 获取对应芯片的安装包。未签名，首次打开需在系统设置中允许。</p>
+      <div class="dl">
+        <a class="pkg" href="https://github.com/chunhui2001/rust-sql-studio/releases/download/v0.1.0/Rust-SQL-Studio-0.1.0-macos-arm64.dmg">
+          Apple Silicon
+          <small>Rust-SQL-Studio-0.1.0-macos-arm64.dmg</small>
+        </a>
+        <a class="pkg" href="https://github.com/chunhui2001/rust-sql-studio/releases/download/v0.1.0/Rust-SQL-Studio-0.1.0-macos-x86_64.dmg">
+          Intel
+          <small>Rust-SQL-Studio-0.1.0-macos-x86_64.dmg</small>
+        </a>
+        <a class="pkg" href="https://github.com/chunhui2001/rust-sql-studio/releases/download/v0.1.0/Rust-SQL-Studio-0.1.0-macos-arm64.pkg">
+          Apple Silicon · pkg
+          <small>安装到 /Applications</small>
+        </a>
+        <a class="pkg" href="https://github.com/chunhui2001/rust-sql-studio/releases/download/v0.1.0/Rust-SQL-Studio-0.1.0-macos-x86_64.pkg">
+          Intel · pkg
+          <small>安装到 /Applications</small>
+        </a>
+      </div>
+      <p class="meta" style="margin-top:16px">
+        完整发布说明与校验见
+        <a href="https://github.com/chunhui2001/rust-sql-studio/releases/tag/v0.1.0">Releases</a>
+        · 从源码构建：<code>cargo run</code> · 双架构打包：<code>make package</code>
+      </p>
+    </section>
+  </main>
+
+  <footer class="wrap">
+    <span>Rust SQL Studio · 纯 Rust · GPUI</span>
+    <span>
+      <a href="https://github.com/chunhui2001/rust-sql-studio">GitHub</a>
+      ·
+      <a href="https://github.com/chunhui2001/rust-sql-studio/releases">Releases</a>
+    </span>
+  </footer>
+</body>
+</html>

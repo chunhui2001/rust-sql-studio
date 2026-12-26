@@ -16,10 +16,10 @@ build0:
 	SQLX_OFFLINE=true RUSTFLAGS="-C target-feature=+crt-static" BUILDING_INFO='$(BUILD_INFO)' cargo build --release --manifest-path=./Cargo.toml
 	mv target/release/$(APP_NAME) target/release/$(DIST_NAME)
 
-up0:
+start:
 	@mv ./target/release/$(DIST_NAME) ./ 2>&1 | true
 	./$(DIST_NAME)
 
-# macOS app bundle, drag-to-Applications disk image, and .pkg installer, under dist/.
+# macOS app bundle, dmg, and pkg for Apple Silicon (arm64) and Intel (x86_64), under dist/.
 package:
 	sh packaging/macos/package.sh
