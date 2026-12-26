@@ -120,6 +120,75 @@
       height: 8px; background: #22343b; border-radius: 999px; overflow: hidden; margin: 8px 0 4px;
     }
     .progress > i { display: block; height: 100%; background: var(--accent); }
+    .gantt-wrap {
+      overflow-x: auto; margin: 0 0 28px;
+      border: 1px solid var(--line); border-radius: 14px; background: var(--surface);
+    }
+    .gantt {
+      --label: 168px;
+      --cols: 7;
+      min-width: 720px;
+      display: grid;
+      grid-template-columns: var(--label) repeat(var(--cols), 1fr);
+      font-size: 12px;
+    }
+    .gantt-month, .gantt-label, .gantt-track {
+      border-bottom: 1px solid var(--line);
+    }
+    .gantt-month {
+      color: var(--muted); font-weight: 600; text-align: center;
+      padding: 12px 4px; background: var(--surface-2);
+      border-left: 1px solid var(--line);
+    }
+    .gantt-corner { background: var(--surface-2); border-bottom: 1px solid var(--line); }
+    .gantt-label {
+      padding: 10px 12px; color: var(--text); display: flex; align-items: center;
+      font-weight: 600; white-space: nowrap;
+    }
+    .gantt-track {
+      grid-column: 2 / -1;
+      display: grid;
+      grid-template-columns: repeat(var(--cols), 1fr);
+      position: relative;
+      min-height: 44px;
+      background-image: repeating-linear-gradient(
+        to right,
+        transparent 0,
+        transparent calc(100% / 7 - 1px),
+        var(--line) calc(100% / 7 - 1px),
+        var(--line) calc(100% / 7)
+      );
+    }
+    .gantt-track::before {
+      content: "";
+      position: absolute;
+      top: 0; bottom: 0;
+      left: calc(100% * 2.85 / 7);
+      width: 2px;
+      background: var(--accent);
+      opacity: .7;
+      z-index: 1;
+    }
+    .gantt-bar {
+      grid-row: 1;
+      align-self: center;
+      height: 18px;
+      margin: 0 6px;
+      border-radius: 999px;
+      z-index: 2;
+      display: flex; align-items: center; padding: 0 8px;
+      color: #062026; font-weight: 700; font-size: 11px;
+      white-space: nowrap; overflow: hidden;
+    }
+    .gantt-bar.done { background: var(--done); }
+    .gantt-bar.next { background: var(--next); }
+    .gantt-bar.todo { background: #4d646c; color: var(--text); }
+    .gantt-now {
+      grid-column: 1 / -1;
+      display: flex; justify-content: flex-start; align-items: center;
+      gap: 8px; padding: 8px 12px; color: var(--muted);
+    }
+    .gantt-now b { color: var(--accent); font-weight: 700; }
     .dl {
       display: grid; grid-template-columns: 1fr 1fr; gap: 12px;
     }
@@ -157,6 +226,7 @@
         <a href="#features">功能</a>
         <a href="#stack">技术栈</a>
         <a href="#architecture">架构</a>
+        <a href="#gantt">甘特图</a>
         <a href="#roadmap">路线图</a>
         <a href="#download">下载</a>
         <a href="https://github.com/chunhui2001/rust-sql-studio">GitHub</a>
@@ -293,7 +363,50 @@
 
     <section id="roadmap">
       <h2>开发路线图</h2>
-      <p class="section-lead">0.1.0 完成日常查询与表结构编辑。后续按平台与连接安全能力推进。</p>
+      <p class="section-lead">0.1.0 完成日常查询与表结构编辑。后续按平台与连接安全能力推进。竖线为 v0.1.0（2026-12）。</p>
+      <div class="gantt-wrap" id="gantt" role="img" aria-label="开发甘特图，横轴为 2026 年 10 月至 2027 年 4 月">
+        <div class="gantt">
+          <div class="gantt-corner"></div>
+          <div class="gantt-month">2026.10</div>
+          <div class="gantt-month">11月</div>
+          <div class="gantt-month">12月</div>
+          <div class="gantt-month">2027.1</div>
+          <div class="gantt-month">2月</div>
+          <div class="gantt-month">3月</div>
+          <div class="gantt-month">4月</div>
+
+          <div class="gantt-label">01 编辑器</div>
+          <div class="gantt-track">
+            <div class="gantt-bar done" style="grid-column: 1 / 3">完成</div>
+          </div>
+          <div class="gantt-label">02 连接与对象树</div>
+          <div class="gantt-track">
+            <div class="gantt-bar done" style="grid-column: 2 / 4">完成</div>
+          </div>
+          <div class="gantt-label">03 查询与结果</div>
+          <div class="gantt-track">
+            <div class="gantt-bar done" style="grid-column: 2 / 4">完成</div>
+          </div>
+          <div class="gantt-label">04 补全与 DDL</div>
+          <div class="gantt-track">
+            <div class="gantt-bar done" style="grid-column: 3 / 4">完成</div>
+          </div>
+          <div class="gantt-label">05 连接安全</div>
+          <div class="gantt-track">
+            <div class="gantt-bar next" style="grid-column: 4 / 6">下一步</div>
+          </div>
+          <div class="gantt-label">06 跨平台</div>
+          <div class="gantt-track">
+            <div class="gantt-bar todo" style="grid-column: 5 / 8">规划</div>
+          </div>
+          <div class="gantt-now">
+            <span class="status done"><i class="dot"></i>已完成</span>
+            <span class="status next"><i class="dot"></i>进行中</span>
+            <span class="status todo"><i class="dot"></i>规划中</span>
+            <b>v0.1.0 · 2026.12</b>
+          </div>
+        </div>
+      </div>
       <div class="grid cards-2">
         <article class="card">
           <h3>01 基础工程与编辑器 <span class="status done"><i class="dot"></i>完成</span></h3>
