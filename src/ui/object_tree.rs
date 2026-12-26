@@ -554,6 +554,25 @@ impl ObjectTree {
         });
     }
 
+    /// Table rows: a single click selects the table; a double click opens it.
+    /// Expansion is only via the chevron.
+    fn on_table_mouse_down(
+        &mut self,
+        ix: usize,
+        item: &TreeItem,
+        click_count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.tree_selection = Some(item.id.clone());
+        self.tree.update(cx, |tree, cx| {
+            let ix = tree.index_of(&item.id).unwrap_or(ix);
+            tree.set_selected_index(Some(ix), cx);
+        });
+        if click_count == 2 {
+            self.open_table(item, cx);
+        }
+    }
+
     /// Opens a filter for the node's children, or closes it.
     ///
     /// `node_id` is a database id (filter tables) or a table id (filter columns).
@@ -1815,13 +1834,11 @@ impl ObjectTree {
                         _ = open.update(cx, |tree, cx| tree.open_table(&open_item, cx));
                     },
                 ))
-                .item(
-                    PopupMenuItem::new("表详情")
-                        .icon(IconName::Info)
-                        .on_click(move |_, _, cx| {
-                            _ = detail.update(cx, |tree, cx| tree.show_table_detail(&item, cx));
-                        }),
-                )
+                .item(PopupMenuItem::new("表详情").icon(IconName::Info).on_click(
+                    move |_, _, cx| {
+                        _ = detail.update(cx, |tree, cx| tree.show_table_detail(&item, cx));
+                    },
+                ))
                 .item(PopupMenuItem::new("表结构").icon(IconName::List).on_click(
                     move |_, _, cx| {
                         _ = structure.update(cx, |tree, cx| {
@@ -1830,15 +1847,13 @@ impl ObjectTree {
                     },
                 ))
                 .separator()
-                .item(
-                    PopupMenuItem::new("删除表")
-                        .icon(IconName::Trash)
-                        .on_click(move |_, window, cx| {
-                            _ = drop.update(cx, |tree, cx| {
-                                tree.confirm_drop_table(&drop_item, window, cx)
-                            });
-                        }),
-                );
+                .item(PopupMenuItem::new("删除表").icon(IconName::Trash).on_click(
+                    move |_, window, cx| {
+                        _ = drop.update(cx, |tree, cx| {
+                            tree.confirm_drop_table(&drop_item, window, cx)
+                        });
+                    },
+                ));
         }
         if entry.depth() == 1 {
             let (open, create, refresh, item) = (
@@ -1857,13 +1872,11 @@ impl ObjectTree {
                             _ = open.update(cx, |tree, cx| tree.open_database(&open_item, cx));
                         }),
                 )
-                .item(
-                    PopupMenuItem::new("新建表")
-                        .icon(IconName::Plus)
-                        .on_click(move |_, _, cx| {
-                            _ = create.update(cx, |tree, cx| tree.create_table(&create_item, cx));
-                        }),
-                )
+                .item(PopupMenuItem::new("新建表").icon(IconName::Plus).on_click(
+                    move |_, _, cx| {
+                        _ = create.update(cx, |tree, cx| tree.create_table(&create_item, cx));
+                    },
+                ))
                 .item(
                     PopupMenuItem::new("刷新")
                         .icon(IconName::RefreshCw)
@@ -2326,7 +2339,34 @@ impl Render for ObjectTree {
                                     .gap_1p5()
                                     .when(!is_column, |this| this.text_sm())
                                     .when_some(color, |this, c| this.text_color(c))
-                                    .child(chevron.xsmall())
+                                    .child(if is_table {
+                                        // Only the disclosure arrow expands columns; the table
+                                        // name click is reserved for selection / double-click open.
+                                        let (open, item_id) = (open.clone(), item.id.clone());
+                                        let expand = !entry.is_expanded();
+                                        div()
+                                            .id(("table-chevron", ix))
+                                            .flex_none()
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    _ = open.update(cx, |tree, cx| {
+                                                        tree.set_node_expanded(
+                                                            item_id.clone(),
+                                                            expand,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                },
+                                            )
+                                            .child(chevron.xsmall())
+                                            .into_any_element()
+                                    } else {
+                                        chevron.xsmall().into_any_element()
+                                    })
                                     .child(if is_column {
                                         let (emit, label) = (open.clone(), item.label.clone());
                                         div()
@@ -2518,10 +2558,13 @@ impl Render for ObjectTree {
                                     .then(|| dragged_table(&root_configs, item))
                                     .flatten();
                                 let (open, item) = (open.clone(), item.clone());
-                                this.on_click(move |event, _, cx| {
-                                    if event.click_count() == 2 {
-                                        _ = open.update(cx, |tree, cx| tree.open_table(&item, cx));
-                                    }
+                                // Stop Tree's row handler so a name click selects without
+                                // expanding; the chevron toggles columns instead.
+                                this.on_mouse_down(MouseButton::Left, move |event, _, cx| {
+                                    cx.stop_propagation();
+                                    _ = open.update(cx, |tree, cx| {
+                                        tree.on_table_mouse_down(ix, &item, event.click_count, cx)
+                                    });
                                 })
                                 .when(has_col_sel && !drag_column_names.is_empty(), |this| {
                                     this.on_drag(
